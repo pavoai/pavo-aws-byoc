@@ -34,13 +34,17 @@ locals {
 
   # One wildcard per base covers api./auth./kibana./temporal./grafana. (one label).
   wildcard_bases = distinct([local.app_domain, local.derived])
-  auth_covered = anytrue([
-    for b in local.wildcard_bases : can(regex("^[^.]+\\.${replace(b, ".", "\\.")}$", local.auth_host))
+  extra_hosts = compact([
+    local.auth_host,
+    var.observability_grafana_host != "" ? "grafana.${var.observability_grafana_host}" : "",
   ])
+  uncovered_hosts = [for h in local.extra_hosts : h if !anytrue([
+    for b in local.wildcard_bases : can(regex("^[^.]+\\.${replace(b, ".", "\\.")}$", h))
+  ])]
 
   san_candidates = concat(
     flatten([for b in local.wildcard_bases : [b, "*.${b}"]]),
-    local.auth_covered ? [] : [local.auth_host],
+    local.uncovered_hosts,
   )
   sans = [for s in distinct(local.san_candidates) : s if s != local.app_domain]
 }
@@ -49,14 +53,14 @@ locals {
 # reads. vpc_id is published by every bootstrap apply; SSM itself is reachable
 # before the bootstrap (Omnistrate creates that endpoint with the cell).
 data "aws_ssm_parameters_by_path" "cell" {
-  count           = local.strict ? 1 : 0
+  count           = local.strict && var.require_cell_bootstrap ? 1 : 0
   path            = "/pavo/cells/${var.eks_cluster_name}"
   recursive       = false
   with_decryption = false
 }
 
 locals {
-  bootstrap_applied = contains(
+  bootstrap_applied = !var.require_cell_bootstrap || contains(
     try(data.aws_ssm_parameters_by_path.cell[0].names, []),
     "/pavo/cells/${var.eks_cluster_name}/vpc_id",
   )

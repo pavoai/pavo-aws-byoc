@@ -22,11 +22,13 @@ provider "aws" {
   region = var.aws_region
 
   default_tags {
-    tags = {
+    tags = merge({ for kv in split(",", var.resource_tags) :
+      trimspace(split("=", kv)[0]) => trimspace(join("=", slice(split("=", kv), 1, length(split("=", kv))))) if trimspace(kv) != ""
+      }, {
       managed_by  = "pavo"
       customer    = var.customer_name
       environment = "prod"
       instance    = var.instance_id
-    }
+    })
   }
 }

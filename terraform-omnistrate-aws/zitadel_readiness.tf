@@ -18,7 +18,7 @@
 # The readiness Job reuses the provisioner SA but needs to READ cert-manager
 # Certificates too — extend that Role with a get on certificates.
 resource "kubernetes_role_v1" "zitadel_readiness" {
-  count = local.zitadel_count
+  count = local.zitadel_count * local.k8s
   metadata {
     name      = "zitadel-readiness"
     namespace = local.zitadel_namespace
@@ -39,7 +39,7 @@ resource "kubernetes_role_v1" "zitadel_readiness" {
 }
 
 resource "kubernetes_role_binding_v1" "zitadel_readiness" {
-  count = local.zitadel_count
+  count = local.zitadel_count * local.k8s
   metadata {
     name      = "zitadel-readiness"
     namespace = local.zitadel_namespace
@@ -57,7 +57,7 @@ resource "kubernetes_role_binding_v1" "zitadel_readiness" {
 }
 
 resource "kubernetes_job_v1" "zitadel_readiness" {
-  count = local.zitadel_count
+  count = local.zitadel_count * local.k8s
 
   depends_on = [
     kubernetes_job_v1.zitadel_provision, # identity config applied + handoff written

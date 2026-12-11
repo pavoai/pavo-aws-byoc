@@ -1,0 +1,249 @@
+{{- define "pavo.temporal.nginxConf" -}}
+server {
+  listen 8043;
+
+  # Decode POSTs can approach the 2MB blob limit; both nginx layers
+  # default to 1m (the ingress carries the matching proxy-body-size).
+  client_max_body_size 8m;
+
+  auth_basic "Pavo Temporal";
+  auth_basic_user_file /etc/nginx/auth/htpasswd;
+
+  # Unauthenticated liveness surface for kubelet only — static 200,
+  # proxies nothing.
+  location = /nginx-health {
+    auth_basic off;
+    return 200 "ok";
+  }
+
+  location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;
+    proxy_read_timeout 300s;
+  }
+{{- if include "pavo.temporal.codecOn" . }}
+
+  # Same-origin decode path for the browser (UI's TEMPORAL_CODEC_ENDPOINT
+  # points here) — same basic-auth gate as the UI itself.
+  location /codec/ {
+    proxy_pass http://127.0.0.1:8090/;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+  }
+{{- end }}
+}
+{{- end }}
+{{- /* ui-server's own config, mounted to pin its bind to loopback (no env knob).
+`# enable-template` keeps upstream env templating, so the braces stay literal. */}}
+{{- define "pavo.temporal.uiConfig" -}}
+{{ `# enable-template
+host: 127.0.0.1
+temporalGrpcAddress: {{ env "TEMPORAL_ADDRESS" }}
+port: {{ env "TEMPORAL_UI_PORT" | default "8080" }}
+enableUi: true
+defaultNamespace: {{ env "TEMPORAL_DEFAULT_NAMESPACE" }}
+tls:
+  caFile: {{ env "TEMPORAL_TLS_CA" }}
+  certFile: {{ env "TEMPORAL_TLS_CERT" }}
+  keyFile: {{ env "TEMPORAL_TLS_KEY" }}
+  serverName: {{ env "TEMPORAL_TLS_SERVER_NAME" }}
+  enableHostVerification: true
+codec:
+  endpoint: {{ env "TEMPORAL_CODEC_ENDPOINT" | default "" }}` }}
+{{- end }}
+{{- if include "pavo.on" .Values.temporal.enabled }}
+{{- $codec := include "pavo.temporal.codecOn" . }}
+{{- $frontendHost := .Values.temporal.server.config.tls.frontend.client.serverName }}
+{{- $webHost := required "temporal.webHost" .Values.temporal.webHost }}
+{{- $labels := dict "app.kubernetes.io/name" "temporal-web" "app.kubernetes.io/instance" .Release.Namespace | toYaml }}
+# UI (+ optional codec) bind 127.0.0.1; nginx basic auth is the only exposed
+# port, gating `/` and the browser's same-origin `/codec` alike.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: temporal-web-nginx
+data:
+  default.conf: |
+    {{- include "pavo.temporal.nginxConf" . | nindent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: temporal-web-ui-config
+data:
+  docker.yaml: |
+    {{- include "pavo.temporal.uiConfig" . | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: temporal-web
+  labels:
+    {{- $labels | nindent 4 }}
+  annotations:
+    # Reloader restarts on UI client cert renewal (~day 60) so mTLS keeps working.
+    secret.reloader.stakater.com/reload: {{ ternary "temporal-ui-client-cert,temporal-codec-key" "temporal-ui-client-cert" (eq $codec "true") }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- $labels | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- $labels | nindent 8 }}
+      annotations:
+        # nginx/ui-server read config once at start.
+        checksum/nginx-conf: {{ include "pavo.temporal.nginxConf" . | sha256sum }}
+        checksum/ui-config: {{ include "pavo.temporal.uiConfig" . | sha256sum }}
+    spec:
+      nodeSelector:
+        node.kubernetes.io/instance-type: {{ required "workloadInstanceType" .Values.workloadInstanceType | quote }}
+      containers:
+        - name: nginx
+          image: {{ required "images.nginx" .Values.images.nginx }}
+          ports:
+            - name: http
+              containerPort: 8043
+          volumeMounts:
+            - name: nginx-conf
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+            - name: ui-auth
+              mountPath: /etc/nginx/auth
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /nginx-health
+              port: 8043
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests: {cpu: 25m, memory: 32Mi}
+            limits: {memory: 64Mi}
+        - name: ui
+          image: {{ required "images.temporal_ui" .Values.images.temporal_ui }}
+          env:
+            - name: TEMPORAL_ADDRESS
+              value: "{{ $frontendHost }}:{{ .Values.temporal.server.frontend.service.port }}"
+            - name: TEMPORAL_UI_PORT
+              value: "8080"
+            - name: TEMPORAL_DEFAULT_NAMESPACE
+              value: {{ required "temporal.namespace" .Values.temporal.namespace | quote }}
+            - name: TEMPORAL_TLS_CERT
+              value: /certs/tls.crt
+            - name: TEMPORAL_TLS_KEY
+              value: /certs/tls.key
+            - name: TEMPORAL_TLS_CA
+              value: /certs/ca.crt
+            - name: TEMPORAL_TLS_SERVER_NAME
+              value: {{ $frontendHost | quote }}
+            {{- if $codec }}
+            - name: TEMPORAL_CODEC_ENDPOINT
+              value: "https://{{ $webHost }}/codec"
+            {{- end }}
+          volumeMounts:
+            - name: ui-client-cert
+              mountPath: /certs
+              readOnly: true
+            - name: ui-config
+              mountPath: /home/ui-server/config/docker.yaml
+              subPath: docker.yaml
+              readOnly: true
+          # The UI answers 200 whatever the frontend's state; exec because it
+          # binds loopback, out of the kubelet's reach.
+          readinessProbe:
+            exec:
+              command: ["wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 256Mi}
+        {{- if $codec }}
+        - name: codec
+          image: {{ .Values.images.temporal_codec }}
+          command: ["python", "-m", "temporal.codec.server"]
+          env:
+            - name: CODEC_SERVER_HOST
+              value: 127.0.0.1
+            - name: CODEC_SERVER_PORT
+              value: "8090"
+            - name: TEMPORAL_PAYLOAD_CODEC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: temporal-codec-key
+                  key: TEMPORAL_PAYLOAD_CODEC_KEY
+          # Loopback bind; probe with the image's own python.
+          readinessProbe:
+            exec:
+              command: ["python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3).status == 200 else 1)"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 256Mi}
+        {{- end }}
+      volumes:
+        - name: nginx-conf
+          configMap:
+            name: temporal-web-nginx
+        - name: ui-auth
+          secret:
+            secretName: temporal-ui-auth
+            items:
+              - key: htpasswd
+                path: htpasswd
+        - name: ui-client-cert
+          secret:
+            secretName: temporal-ui-client-cert
+        - name: ui-config
+          configMap:
+            name: temporal-web-ui-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: temporal-web
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  selector:
+    {{- $labels | nindent 4 }}
+  ports:
+    - name: http
+      port: 8043
+      targetPort: 8043
+---
+# pavo-nginx (cell-scoped); exposure and issuer follow network_posture.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: temporal-web
+  annotations:
+    cert-manager.io/cluster-issuer: {{ required "ingressClusterIssuer" .Values.ingressClusterIssuer | quote }}
+    # Matches the sidecar's client_max_body_size for /codec decode POSTs.
+    nginx.ingress.kubernetes.io/proxy-body-size: 8m
+spec:
+  ingressClassName: pavo-nginx
+  tls:
+    - hosts: [{{ $webHost }}]
+      secretName: temporal-web-tls
+  rules:
+    - host: {{ $webHost }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: temporal-web
+                port:
+                  number: 8043
+{{- end }}

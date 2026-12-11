@@ -1,0 +1,247 @@
+{{- if include "pavo.on" .Values.zitadel.enabled }}
+{{- $p := .Values.zitadel.provision }}
+{{- $authHost := required "zitadel.authHost" .Values.zitadel.authHost }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: zitadel-provisioner
+  annotations:
+    eks.amazonaws.com/role-arn: {{ required "zitadel.provision.roleArn" $p.roleArn | quote }}
+---
+# Handoff writes via kubectl apply (GET, then POST or PATCH). create can't be
+# name-scoped; get/patch are.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: zitadel-provisioner
+rules:
+  - apiGroups: [""]
+    resources: ["secrets", "configmaps"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["zitadel-backend-secret"]
+    verbs: ["get", "patch"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["zitadel-frontend-public-config"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: zitadel-provisioner
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: zitadel-provisioner
+subjects:
+  - kind: ServiceAccount
+    name: zitadel-provisioner
+    namespace: {{ .Release.Namespace }}
+---
+# Post-hook after Setup, every install/upgrade. Terraform against the in-VPC
+# Zitadel with the FirstInstance key (its script waits for Zitadel healthz),
+# then a handoff into the objects api-gateway + frontend read.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pavo-zitadel-provision
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "40"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 900
+  ttlSecondsAfterFinished: 600
+  template:
+    spec:
+      enableServiceLinks: false
+      nodeSelector:
+        node.kubernetes.io/instance-type: {{ required "workloadInstanceType" .Values.workloadInstanceType | quote }}
+      serviceAccountName: zitadel-provisioner
+      restartPolicy: Never
+      # The provider dials the public auth host and expects that issuer; resolve
+      # it in-pod to the zitadel Service (pod-level: the provisioner runs as uid
+      # 1000 and can't edit /etc/hosts).
+      hostAliases:
+        - ip: {{ required "zitadel.serviceClusterIP" .Values.zitadel.serviceClusterIP }}
+          hostnames:
+            - {{ $authHost }}
+      # Provisioner runs as uid 1000; fsGroup makes /handoff and the mounted
+      # secrets usable. No pod-wide runAsNonRoot: handoff uses a root image.
+      securityContext:
+        fsGroup: 1000
+      initContainers:
+        # Wraps the baked entrypoint: a bundle of system CAs + Zitadel's
+        # self-signed CA, since insecure_skip_verify_tls doesn't cover the
+        # provider's JWT-profile token client.
+        - name: provision
+          image: {{ required "images.zitadel_provisioner" .Values.images.zitadel_provisioner }}
+          command: ["/bin/sh", "-c"]
+          args:
+            - "cat /etc/ssl/certs/ca-certificates.crt /zitadel-ca/ca.crt > /tmp/ca-bundle.pem && exec /usr/local/bin/provision.sh"
+          env:
+            - name: SSL_CERT_FILE
+              value: "/tmp/ca-bundle.pem"
+            - name: BACKEND_BUCKET
+              value: {{ required "zitadel.provision.stateBucket" $p.stateBucket | quote }}
+            - name: BACKEND_KEY
+              value: "zitadel/terraform.tfstate"
+            - name: BACKEND_REGION
+              value: {{ required "awsRegion" .Values.awsRegion | quote }}
+            - name: ZITADEL_INTERNAL_URL
+              value: {{ required "zitadel.internalUrl" .Values.zitadel.internalUrl | quote }}
+            - name: EXPECTED_ISSUER
+              value: {{ printf "https://%s" $authHost | quote }}
+            - name: HANDOFF_DIR
+              value: "/handoff"
+            - name: TF_VAR_zitadel_domain
+              value: {{ $authHost | quote }}
+            - name: TF_VAR_zitadel_port
+              value: "8080"
+            # Full verification against the mounted CA (SSL_CERT_FILE).
+            - name: TF_VAR_zitadel_insecure
+              value: "false"
+            - name: TF_VAR_zitadel_jwt_profile_file
+              value: "/keys/sa.json"
+            - name: TF_VAR_customer_name
+              value: {{ required "customerName" .Values.customerName | quote }}
+            - name: TF_VAR_base_domain
+              value: {{ required "baseDomain" .Values.baseDomain | quote }}
+            - name: TF_VAR_primary_external_identity_provider_automation_enabled
+              value: {{ ternary "true" "false" (eq (include "pavo.on" $p.idp.automationEnabled) "true") | quote }}
+            - name: TF_VAR_primary_external_identity_provider_type
+              value: {{ $p.idp.type | quote }}
+            - name: TF_VAR_primary_external_identity_provider_label
+              value: {{ $p.idp.label | quote }}
+            - name: TF_VAR_primary_external_identity_provider_prompt
+              value: {{ $p.idp.prompt | quote }}
+            - name: TF_VAR_primary_external_identity_provider_client_id
+              value: {{ $p.idp.clientId | quote }}
+            - name: TF_VAR_primary_external_identity_provider_client_secret
+              valueFrom:
+                secretKeyRef:
+                  name: zitadel-idp-client-secret
+                  key: client_secret
+            - name: TF_VAR_primary_external_identity_provider_oidc_issuer
+              value: {{ $p.idp.oidcIssuer | quote }}
+            - name: TF_VAR_primary_external_identity_provider_saml_metadata_url
+              value: {{ $p.idp.samlMetadataUrl | quote }}
+            # Base64; pavo-customer-bootstrap decodes it.
+            - name: TF_VAR_primary_external_identity_provider_saml_metadata_xml_base64
+              valueFrom:
+                secretKeyRef:
+                  name: zitadel-idp-saml-metadata
+                  key: xml_base64
+            - name: TF_VAR_primary_external_identity_provider_saml_attribute_names
+              value: {{ $p.idp.samlAttributeNames | quote }}
+            # The image WORKDIR is root-owned; OpenTofu's .terraform goes here.
+            - name: TF_DATA_DIR
+              value: "/tf-data"
+          volumeMounts:
+            - name: tf-data
+              mountPath: /tf-data
+            - name: machine-key
+              mountPath: /keys
+              readOnly: true
+            - name: handoff
+              mountPath: /handoff
+            - name: zitadel-ca
+              mountPath: /zitadel-ca
+              readOnly: true
+      containers:
+        # Module outputs → K8s objects; the client secret goes to the backend only.
+        - name: handoff
+          image: {{ required "images.alpine_k8s" .Values.images.alpine_k8s }}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              OUT=/handoff/outputs.json
+              get() { jq -r ".$1.value // \"\"" "$OUT"; }
+
+              cid="$(get zitadel_oidc_client_id)"
+              csec="$(get zitadel_oidc_client_secret)"
+              org="$(get zitadel_org_id)"
+              idp="$(get zitadel_idp_id)"
+              dom="$(get zitadel_org_primary_domain)"
+              iss="$(get zitadel_issuer)"
+              en="$(get primary_external_identity_provider_enabled)"
+              ty="$(get primary_external_identity_provider_type)"
+              la="$(get primary_external_identity_provider_label)"
+              pr="$(get primary_external_identity_provider_prompt)"
+
+              # Numeric Zitadel ids exceed JS 2^53, so the frontend consumes them
+              # base64-encoded (matches the central pass-through contract).
+              b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
+
+              # api-gateway secret — client secret + org/idp live ONLY here.
+              # No identity LOGIC lives here — the handoff only
+              # materializes pavo-customer-bootstrap outputs ($cid, $csec, $iss, …
+              # via `get zitadel_*`) into the K8s secret its in-namespace consumers
+              # read, with base64encode as the one allowed transform. It must run in
+              # this module because bootstrap executes inside the provisioner and has
+              # no kubectl access to the outer instance namespace.
+              # ZITADEL_DOMAIN + ZITADEL_CLIENT_ID_BASE64 are also written here so
+              # they OVERRIDE the chart's central-defaulted / stale-result-param
+              # values (envFrom lists this secret AFTER the chart ConfigMap, so its
+              # keys win). Without this the api-gateway does its OIDC code→token
+              # exchange against the central broker (auth.pavoai.com) with a stale
+              # client id — the self_hosted app lives only in the in-VPC Zitadel, so
+              # the exchange fails "invalid_client: no active client not found".
+              # ZITADEL_DOMAIN=the self_hosted issuer (auth.<customer>.pavoai.dev,
+              # resolvable in-pod to the ingress); CLIENT_ID_BASE64=this instance's
+              # freshly-provisioned OIDC client (api-gateway prefers the base64 var).
+              kubectl -n "$NS" create secret generic "$BACKEND_SECRET" \
+                --from-literal=ZITADEL_CLIENT_ID="$cid" \
+                --from-literal=ZITADEL_CLIENT_ID_BASE64="$(b64 "$cid")" \
+                --from-literal=ZITADEL_CLIENT_SECRET="$csec" \
+                --from-literal=ZITADEL_DOMAIN="$iss" \
+                --from-literal=ZITADEL_ORG_ID="$org" \
+                --from-literal=ZITADEL_IDP_ID="$idp" \
+                --dry-run=client -o yaml | kubectl apply -f -
+
+              # frontend public config — NO client secret; keys/ids base64 to match
+              # start.sh's VITE_* contract (VITE_ZITADEL_AUTHORITY + redirect URI
+              # are Terraform-known and injected via Helm, not here).
+              kubectl -n "$NS" create configmap "$FRONTEND_CONFIG" \
+                --from-literal=VITE_ZITADEL_CLIENT_ID_BASE64="$(b64 "$cid")" \
+                --from-literal=VITE_ZITADEL_ORGANIZATION_ID_BASE64="$(b64 "$org")" \
+                --from-literal=VITE_ZITADEL_IDP_ID_BASE64="$(b64 "$idp")" \
+                --from-literal=VITE_ZITADEL_PRIMARY_DOMAIN="$dom" \
+                --from-literal=VITE_PRIMARY_EXTERNAL_IDENTITY_PROVIDER_ENABLED="$en" \
+                --from-literal=VITE_PRIMARY_EXTERNAL_IDENTITY_PROVIDER_TYPE="$ty" \
+                --from-literal=VITE_PRIMARY_EXTERNAL_IDENTITY_PROVIDER_LABEL="$la" \
+                --from-literal=VITE_PRIMARY_EXTERNAL_IDENTITY_PROVIDER_PROMPT="$pr" \
+                --dry-run=client -o yaml | kubectl apply -f -
+
+              echo "handoff objects written: $BACKEND_SECRET (+secret) / $FRONTEND_CONFIG (public)"
+          env:
+            - name: NS
+              value: {{ .Release.Namespace }}
+            - name: BACKEND_SECRET
+              value: zitadel-backend-secret
+            - name: FRONTEND_CONFIG
+              value: zitadel-frontend-public-config
+          volumeMounts:
+            - name: handoff
+              mountPath: /handoff
+              readOnly: true
+      volumes:
+        - name: machine-key
+          secret:
+            secretName: zitadel-provisioner-credential
+        # Self-signed CA behind Zitadel's internal serving cert.
+        - name: zitadel-ca
+          secret:
+            secretName: zitadel-internal-tls
+            items:
+              - key: ca.crt
+                path: ca.crt
+        - name: handoff
+          emptyDir: {}
+        - name: tf-data
+          emptyDir: {}
+{{- end }}

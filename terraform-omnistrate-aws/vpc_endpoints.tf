@@ -42,7 +42,7 @@ variable "enable_vpc_endpoints" {
     endpoint, and required for the strict posture and for instance tofu on a
     private cell (no NAT, see pavo-bootstrap-aws/RUNBOOKS.md). Set false only
     for cost-sensitive non-strict deployments that accept AWS-service traffic
-    over the NAT gateway.
+    over the NAT gateway, or strict ones with strict_internet_egress.
   EOT
   type        = bool
   default     = true
@@ -137,10 +137,10 @@ locals {
 }
 
 # One subnet per AZ — interface endpoints permit at most one subnet per
-# Availability Zone, so we cannot pass data.aws_subnets.private.ids directly
+# Availability Zone, so we cannot pass local.private_subnet_ids directly
 # (a cell may expose multiple private subnets in the same AZ).
 data "aws_subnet" "private_by_id" {
-  for_each = var.enable_vpc_endpoints ? toset(data.aws_subnets.private.ids) : []
+  for_each = var.enable_vpc_endpoints ? toset(local.private_subnet_ids) : []
   id       = each.value
 }
 

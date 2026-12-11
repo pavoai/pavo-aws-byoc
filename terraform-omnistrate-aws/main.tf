@@ -13,17 +13,24 @@
 # -----------------------------------------------------------------------------
 
 # -----------------------------------------------------------------------------
-# Data sources — VPC subnets (Omnistrate-provisioned)
+# Data sources — VPC subnets
 # -----------------------------------------------------------------------------
 
+locals {
+  _explicit_private_subnet_ids = [for s in split(",", var.private_subnet_ids) : trimspace(s) if trimspace(s) != ""]
+  private_subnet_ids           = length(local._explicit_private_subnet_ids) > 0 ? local._explicit_private_subnet_ids : data.aws_subnets.private[0].ids
+}
+
+# Omnistrate-built cells: Omnistrate tags its private subnets with this key.
 data "aws_subnets" "private" {
+  count = length(local._explicit_private_subnet_ids) > 0 ? 0 : 1
+
   filter {
     name   = "vpc-id"
     values = [var.vpc_id]
   }
 
   tags = {
-    # Omnistrate tags private subnets with this key
     "kubernetes.io/role/internal-elb" = "1"
   }
 }
@@ -78,6 +85,19 @@ resource "terraform_data" "validate_idp_inputs" {
         trimspace(var.primary_external_identity_provider_type) != ""
       )
       error_message = "primary_external_identity_provider_type is required when primary_external_identity_provider_enabled is true. customer-bootstrap should always emit a non-empty type when the IdP is enabled — check its outputs."
+    }
+
+    # The plan marks these optional where self_hosted is the default (BYOK).
+    precondition {
+      condition     = local.effective_es_mode != "cloud" || trimspace(var.elastic_cloud_region) != ""
+      error_message = "elastic_cloud_region is required when es_mode is cloud."
+    }
+
+    precondition {
+      condition = local.effective_zitadel_mode != "cloud" || alltrue([
+        for v in [var.zitadel_org_id, var.zitadel_oidc_client_id, var.zitadel_oidc_client_secret, var.zitadel_org_primary_domain] : trimspace(v) != ""
+      ])
+      error_message = "zitadel_org_id, zitadel_oidc_client_id, zitadel_oidc_client_secret and zitadel_org_primary_domain are required when zitadel_mode is cloud."
     }
 
     # saml_idp_id is the truth signal for "this customer uses SAML" (set only
@@ -204,7 +224,7 @@ resource "aws_security_group" "efs" {
 
 resource "aws_db_subnet_group" "pavo" {
   name       = "pavo-db-subnet-${var.instance_id}"
-  subnet_ids = data.aws_subnets.private.ids
+  subnet_ids = local.private_subnet_ids
 
   tags = {
     Name = "pavo-db-subnet-${var.instance_id}"
@@ -255,6 +275,8 @@ resource "time_sleep" "wait_for_rds" {
 # VPC access to the private RDS endpoint. psql is not available in the Omnistrate
 # Terraform execution environment.
 resource "kubernetes_job_v1" "create_databases" {
+  count = local.k8s
+
   depends_on = [
     time_sleep.wait_for_rds,
     kubectl_manifest.external_secret_db_credentials, # waits for ESO sync (Ready=True) before reading the K8s Secret
@@ -353,8 +375,10 @@ resource "random_password" "redis_auth" {
 
 # Consumed by the app charts via secretKeyRef (spec aws-values: redis.authSecretName/Key).
 resource "kubernetes_secret_v1" "redis_auth" {
+  count = local.k8s
+
   metadata {
-    name      = "pavo-redis-auth"
+    name      = local.redis_auth_secret_name
     namespace = var.instance_id
   }
 
@@ -365,7 +389,7 @@ resource "kubernetes_secret_v1" "redis_auth" {
 
 resource "aws_elasticache_subnet_group" "pavo" {
   name       = "pavo-ec-subnet-${var.instance_id}"
-  subnet_ids = data.aws_subnets.private.ids
+  subnet_ids = local.private_subnet_ids
 
   tags = {
     Name = "pavo-ec-subnet-${var.instance_id}"
@@ -996,8 +1020,20 @@ resource "aws_efs_file_system" "pavo" {
   }
 }
 
+# EFS allows one mount target per AZ; BYOK node subnets may share an AZ.
+# Keys stay subnet IDs (one subnet per AZ on BYOC = unchanged addresses).
+data "aws_subnet" "efs_mount" {
+  for_each = toset(local.private_subnet_ids)
+  id       = each.value
+}
+
+locals {
+  _efs_subnets_by_az   = { for id, s in data.aws_subnet.efs_mount : s.availability_zone => id... }
+  efs_mount_subnet_ids = [for az, ids in local._efs_subnets_by_az : sort(ids)[0]]
+}
+
 resource "aws_efs_mount_target" "pavo" {
-  for_each = toset(data.aws_subnets.private.ids)
+  for_each = toset(local.efs_mount_subnet_ids)
 
   file_system_id  = aws_efs_file_system.pavo.id
   subnet_id       = each.value
@@ -1008,7 +1044,7 @@ resource "aws_efs_mount_target" "pavo" {
 # If Omnistrate recreates the role, the policy below still names the old role's
 # unique ID and mounts are denied until the next apply of this module.
 data "kubernetes_service_account_v1" "efs_csi_node" {
-  count = var.efs_iam_auth_enforced ? 1 : 0
+  count = var.efs_iam_auth_enforced ? local.k8s : 0
 
   metadata {
     name      = "efs-csi-node-sa"
@@ -1036,7 +1072,7 @@ data "aws_iam_policy_document" "efs" {
 
     principals {
       type        = "AWS"
-      identifiers = var.efs_iam_auth_enforced ? [data.kubernetes_service_account_v1.efs_csi_node[0].metadata[0].annotations["eks.amazonaws.com/role-arn"]] : ["*"]
+      identifiers = var.efs_iam_auth_enforced ? [local.k8s == 1 ? data.kubernetes_service_account_v1.efs_csi_node[0].metadata[0].annotations["eks.amazonaws.com/role-arn"] : var.efs_csi_node_role_arn] : ["*"]
     }
   }
 
@@ -1471,7 +1507,7 @@ data "aws_iam_policy_document" "eso" {
   statement {
     sid       = "ReadInstanceRDSSecret"
     effect    = "Allow"
-    actions   = ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"]
+    actions   = ["secretsmanager:GetSecretValue"]
     resources = [aws_db_instance.postgres.master_user_secret[0].secret_arn]
   }
 
@@ -1497,6 +1533,8 @@ resource "aws_iam_role_policy" "eso" {
 }
 
 resource "kubernetes_service_account_v1" "eso" {
+  count = local.k8s
+
   metadata {
     name      = local.eso_service_account
     namespace = var.instance_id
@@ -1518,6 +1556,8 @@ moved {
 # Ready=True means ESO assumed the role, so the ExternalSecrets that depend on
 # this store are not created before IRSA works.
 resource "kubectl_manifest" "eso_secret_store" {
+  count = local.k8s
+
   yaml_body         = <<-YAML
     apiVersion: external-secrets.io/v1beta1
     kind: SecretStore
@@ -1532,7 +1572,7 @@ resource "kubectl_manifest" "eso_secret_store" {
           auth:
             jwt:
               serviceAccountRef:
-                name: ${kubernetes_service_account_v1.eso.metadata[0].name}
+                name: ${kubernetes_service_account_v1.eso[0].metadata[0].name}
   YAML
   server_side_apply = true
   force_conflicts   = true
@@ -1587,6 +1627,8 @@ resource "kubectl_manifest" "eso_secret_store" {
 # Intentional manifest updates require:
 #   terraform apply -replace=kubectl_manifest.external_secret_db_credentials
 resource "kubectl_manifest" "external_secret_db_credentials" {
+  count = local.k8s
+
   yaml_body         = <<-YAML
     apiVersion: external-secrets.io/v1beta1
     kind: ExternalSecret
@@ -1678,7 +1720,7 @@ resource "kubectl_manifest" "external_secret_db_credentials" {
     # re-creates this manifest when either changes. The replace deletes the
     # owned K8s Secret until ESO re-syncs it (same values), so pods starting in
     # that window wait on CreateContainerConfigError; running pods are unaffected.
-    replace_triggered_by = [aws_db_instance.postgres, kubectl_manifest.eso_secret_store.kind]
+    replace_triggered_by = [aws_db_instance.postgres, kubectl_manifest.eso_secret_store[0].kind]
   }
 
   depends_on = [
@@ -1700,8 +1742,10 @@ resource "kubectl_manifest" "external_secret_db_credentials" {
 # -----------------------------------------------------------------------------
 
 resource "kubernetes_storage_class_v1" "efs_pavo" {
+  count = local.k8s
+
   metadata {
-    name = "efs-pavo-vpc-${var.instance_id}"
+    name = local.efs_storage_class_name
   }
 
   storage_provisioner    = "efs.csi.aws.com"
@@ -1734,6 +1778,8 @@ resource "kubernetes_storage_class_v1" "efs_pavo" {
 # is no longer needed in this module.)
 
 resource "kubectl_manifest" "instance_namespace" {
+  count = local.k8s
+
   server_side_apply = true
   force_conflicts   = true
   field_manager     = "terraform"
@@ -1758,7 +1804,7 @@ resource "kubectl_manifest" "instance_namespace" {
 }
 
 resource "kubernetes_secret_v1" "intern_sandbox_gcsfuse_key" {
-  count = var.sandbox_gcsfuse_enabled && trimspace(var.sandbox_gcsfuse_key_json) != "" ? 1 : 0
+  count = var.sandbox_gcsfuse_enabled && trimspace(var.sandbox_gcsfuse_key_json) != "" ? local.k8s : 0
 
   metadata {
     name      = "pavo-intern-sandbox-gcsfuse-key"
@@ -1783,7 +1829,7 @@ resource "kubernetes_secret_v1" "intern_sandbox_gcsfuse_key" {
 # (pavo-ghcr-signature-pull) in pavo-bootstrap-aws. Reuses $secret.ghcr_dockerconfig
 # — the same org credential the service charts already use for image pulls.
 resource "kubernetes_secret_v1" "ghcr_signature_pull" {
-  count = trimspace(var.ghcr_dockerconfig) != "" ? 1 : 0
+  count = trimspace(var.ghcr_dockerconfig) != "" ? local.k8s : 0
 
   metadata {
     name      = "pavo-ghcr-signature-pull"

@@ -1,5 +1,5 @@
 image:
-  tag: "bf2c146"
+  tag: "f31155a"
 temporalWorkers:
   image:
-    tag: "bf2c146"
+    tag: "f31155a"

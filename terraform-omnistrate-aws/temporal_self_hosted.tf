@@ -221,7 +221,7 @@ data "aws_iam_policy_document" "eso_temporal" {
   statement {
     sid       = "ReadTemporalRDSSecret"
     effect    = "Allow"
-    actions   = ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"]
+    actions   = ["secretsmanager:GetSecretValue"]
     resources = [aws_db_instance.temporal[0].master_user_secret[0].secret_arn]
   }
 
@@ -249,7 +249,7 @@ resource "aws_iam_role_policy" "eso_temporal" {
 # Master creds → K8s Secret (bootstrap Job only; runtime never sees them).
 # Same alekc/kubectl SSA-drift guard as external_secret_db_credentials.
 resource "kubectl_manifest" "temporal_rds_master_external_secret" {
-  count = local.temporal_count
+  count = local.temporal_count * local.k8s
 
   yaml_body = yamlencode({
     apiVersion = "external-secrets.io/v1beta1"
@@ -301,7 +301,7 @@ resource "kubectl_manifest" "temporal_rds_master_external_secret" {
   }
   lifecycle {
     ignore_changes       = [yaml_body]
-    replace_triggered_by = [aws_db_instance.temporal[0], kubectl_manifest.eso_secret_store.kind]
+    replace_triggered_by = [aws_db_instance.temporal[0], kubectl_manifest.eso_secret_store[0].kind]
   }
   depends_on = [
     kubectl_manifest.eso_secret_store,
@@ -316,7 +316,7 @@ resource "kubectl_manifest" "temporal_rds_master_external_secret" {
 # server datastores) mounts this and verifies the RDS hostname — TLS without
 # host verification would still accept a MITM with any RDS-signed cert.
 resource "kubernetes_config_map_v1" "temporal_rds_ca" {
-  count = local.temporal_count
+  count = local.temporal_count * local.k8s
 
   metadata {
     name      = "temporal-rds-ca"
@@ -335,7 +335,7 @@ resource "kubernetes_config_map_v1" "temporal_rds_ca" {
 #    refreshInterval "0", symbols 0 (no psql-quoting hazards), ignore_changes.
 # -----------------------------------------------------------------------------
 resource "kubectl_manifest" "temporal_db_password_generator" {
-  for_each = local.temporal_db_roles
+  for_each = local.k8s == 1 ? local.temporal_db_roles : {}
 
   yaml_body = yamlencode({
     apiVersion = "generators.external-secrets.io/v1alpha1"
@@ -364,7 +364,7 @@ resource "kubectl_manifest" "temporal_db_password_generator" {
 # Role creds → Secrets. Key "password" doubles as the helm chart's
 # existingSecret contract (default secretKey: password).
 resource "kubectl_manifest" "temporal_db_role_external_secret" {
-  for_each = local.temporal_db_roles
+  for_each = local.k8s == 1 ? local.temporal_db_roles : {}
 
   yaml_body = yamlencode({
     apiVersion = "external-secrets.io/v1beta1"
@@ -420,7 +420,7 @@ resource "kubectl_manifest" "temporal_db_role_external_secret" {
 # ({PLAIN} is a format nginx supports natively), so no htpasswd tooling is
 # needed anywhere; operators read the `password` key to log in.
 resource "kubectl_manifest" "temporal_ui_password_generator" {
-  count = local.temporal_count
+  count = local.temporal_count * local.k8s
 
   yaml_body = yamlencode({
     apiVersion = "generators.external-secrets.io/v1alpha1"
@@ -447,7 +447,7 @@ resource "kubectl_manifest" "temporal_ui_password_generator" {
 }
 
 resource "kubectl_manifest" "temporal_ui_auth_external_secret" {
-  count = local.temporal_count
+  count = local.temporal_count * local.k8s
 
   yaml_body = yamlencode({
     apiVersion = "external-secrets.io/v1beta1"
@@ -513,7 +513,7 @@ resource "kubectl_manifest" "temporal_ui_auth_external_secret" {
 resource "kubernetes_secret_v1" "temporal_codec_key" {
   # Same gate as its only consumer (the codec sidecar) — no orphan Secret
   # when the key is set but no codec image is pinned.
-  count = local.temporal_codec_enabled ? 1 : 0
+  count = local.temporal_codec_enabled ? local.k8s : 0
 
   metadata {
     name      = local.temporal_codec_key_secret
@@ -533,7 +533,7 @@ resource "kubernetes_secret_v1" "temporal_codec_key" {
 #    and the server hot-reloads them (tls.refreshInterval below).
 # -----------------------------------------------------------------------------
 resource "kubectl_manifest" "temporal_selfsigned_issuer" {
-  count = local.temporal_count
+  count = local.temporal_count * local.k8s
 
   yaml_body = yamlencode({
     apiVersion = "cert-manager.io/v1"
@@ -551,7 +551,7 @@ resource "kubectl_manifest" "temporal_selfsigned_issuer" {
 }
 
 resource "kubectl_manifest" "temporal_root_ca" {
-  count = local.temporal_count
+  count = local.temporal_count * local.k8s
 
   yaml_body = yamlencode({
     apiVersion = "cert-manager.io/v1"
@@ -593,7 +593,7 @@ resource "kubectl_manifest" "temporal_root_ca" {
 }
 
 resource "kubectl_manifest" "temporal_ca_issuer" {
-  count = local.temporal_count
+  count = local.temporal_count * local.k8s
 
   yaml_body = yamlencode({
     apiVersion = "cert-manager.io/v1"
@@ -617,7 +617,7 @@ resource "kubectl_manifest" "temporal_ca_issuer" {
 # verification passes with NO client-side server-name override (the reason
 # intern's client.py needs no TLS changes).
 resource "kubectl_manifest" "temporal_frontend_cert" {
-  count = local.temporal_count
+  count = local.temporal_count * local.k8s
 
   yaml_body = yamlencode({
     apiVersion = "cert-manager.io/v1"
@@ -666,7 +666,7 @@ resource "kubectl_manifest" "temporal_frontend_cert" {
 # includes ca.crt in each secret, so every consumer mounts cert+key+CA from ONE
 # secret.
 resource "kubectl_manifest" "temporal_client_cert" {
-  for_each = local.temporal_client_certs
+  for_each = local.k8s == 1 ? local.temporal_client_certs : {}
 
   yaml_body = yamlencode({
     apiVersion = "cert-manager.io/v1"
@@ -721,7 +721,7 @@ resource "kubectl_manifest" "temporal_client_cert" {
 #     ALTER ROLE reconciles the DB).
 # -----------------------------------------------------------------------------
 resource "kubernetes_job_v1" "temporal_db_bootstrap" {
-  count = local.temporal_count
+  count = local.temporal_count * local.k8s
 
   depends_on = [
     time_sleep.wait_for_temporal_rds,
@@ -861,7 +861,7 @@ resource "kubernetes_job_v1" "temporal_db_bootstrap" {
 #     (update-schema is the upgrade path).
 # -----------------------------------------------------------------------------
 resource "kubernetes_job_v1" "temporal_schema_setup" {
-  count = local.temporal_count
+  count = local.temporal_count * local.k8s
 
   depends_on = [
     kubernetes_job_v1.temporal_db_bootstrap,
@@ -970,7 +970,7 @@ resource "kubernetes_job_v1" "temporal_schema_setup" {
 #    container) — known chart limitation, harmless.
 # -----------------------------------------------------------------------------
 resource "helm_release" "temporal" {
-  count = local.temporal_count
+  count = local.temporal_count * local.k8s
 
   name       = "temporal"
   repository = local.temporal_chart_repository
@@ -1200,7 +1200,7 @@ resource "helm_release" "temporal" {
 #     idempotent).
 # -----------------------------------------------------------------------------
 resource "kubernetes_job_v1" "temporal_namespace_register" {
-  count = local.temporal_count
+  count = local.temporal_count * local.k8s
 
   depends_on = [helm_release.temporal]
 
@@ -1299,7 +1299,7 @@ resource "kubernetes_job_v1" "temporal_namespace_register" {
 #    basic-auth annotations).
 # -----------------------------------------------------------------------------
 resource "kubernetes_config_map_v1" "temporal_web_nginx" {
-  count = local.temporal_count
+  count = local.temporal_count * local.k8s
 
   metadata {
     name      = "temporal-web-nginx"
@@ -1355,7 +1355,7 @@ resource "kubernetes_config_map_v1" "temporal_web_nginx" {
 # interface. NOTE: the image's TLS env names are TEMPORAL_TLS_CERT/KEY/CA
 # (paths), NOT *_PATH.
 resource "kubernetes_config_map_v1" "temporal_web_ui_config" {
-  count = local.temporal_count
+  count = local.temporal_count * local.k8s
 
   metadata {
     name      = "temporal-web-ui-config"
@@ -1383,7 +1383,7 @@ resource "kubernetes_config_map_v1" "temporal_web_ui_config" {
 }
 
 resource "kubernetes_deployment_v1" "temporal_web" {
-  count = local.temporal_count
+  count = local.temporal_count * local.k8s
 
   depends_on = [
     helm_release.temporal,
@@ -1614,7 +1614,7 @@ resource "kubernetes_deployment_v1" "temporal_web" {
 }
 
 resource "kubernetes_service_v1" "temporal_web" {
-  count = local.temporal_count
+  count = local.temporal_count * local.k8s
 
   metadata {
     name      = "temporal-web"
@@ -1635,7 +1635,7 @@ resource "kubernetes_service_v1" "temporal_web" {
 # On a strict cell (network_posture=strict) this is VPC-only, same as
 # Grafana/Kibana — network lock + the basic-auth credential lock above.
 resource "kubernetes_ingress_v1" "temporal_web" {
-  count = local.temporal_count
+  count = local.temporal_count * local.k8s
 
   metadata {
     name      = "temporal-web"

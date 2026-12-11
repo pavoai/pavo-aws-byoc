@@ -87,7 +87,7 @@ output "redis_tls" {
 
 output "redis_auth_secret_name" {
   description = "Secret holding the AUTH tokens once redis_security_phase >= tls_required; empty before."
-  value       = local.redis_auth ? kubernetes_secret_v1.redis_auth.metadata[0].name : ""
+  value       = local.redis_auth ? local.redis_auth_secret_name : ""
 }
 
 # -----------------------------------------------------------------------------
@@ -341,7 +341,7 @@ output "temporal_client_cert_secret_name" {
 
 output "efs_storage_class_name" {
   description = "EFS StorageClass name for RWX PVCs (replaces filestore_storage_class_name)"
-  value       = kubernetes_storage_class_v1.efs_pavo.metadata[0].name
+  value       = local.efs_storage_class_name
 }
 
 # -----------------------------------------------------------------------------

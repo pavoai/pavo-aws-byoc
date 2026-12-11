@@ -1,0 +1,82 @@
+{{- if include "pavo.on" .Values.observability.enabled }}
+# Grafana's metadata DB (users/orgs/datasources), not metrics or customer data.
+# Single replica on the official postgres image, like Grafana itself.
+apiVersion: v1
+kind: Service
+metadata:
+  name: pavo-observability-postgres
+spec:
+  clusterIP: None
+  selector:
+    app: pavo-observability-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: pavo-observability-postgres
+  labels:
+    app: pavo-observability-postgres
+spec:
+  serviceName: pavo-observability-postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pavo-observability-postgres
+  template:
+    metadata:
+      labels:
+        app: pavo-observability-postgres
+    spec:
+      # Official Debian image uid/gid 999; fsGroup makes the PVC writable non-root.
+      securityContext:
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+      containers:
+        - name: postgres
+          image: {{ required "observability.postgresImage" .Values.observability.postgresImage }}
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_USER
+              value: grafana
+            - name: POSTGRES_DB
+              value: grafana
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: pavo-grafana-postgres
+                  key: password
+            # Subdir so initdb doesn't trip over the volume's lost+found.
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "grafana", "-d", "grafana"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: gp3-cmk
+        resources:
+          requests:
+            storage: 8Gi
+{{- end }}

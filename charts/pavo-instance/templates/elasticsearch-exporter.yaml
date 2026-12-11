@@ -1,0 +1,68 @@
+{{- if include "pavo.on" .Values.elasticsearch.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pavo-es-exporter
+  labels:
+    pavo.ai/es-client: "true"
+  annotations:
+    # --es.ca is read once at start; ECK regenerates this CA yearly.
+    secret.reloader.stakater.com/reload: pavo-es-es-http-certs-public
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pavo-es-exporter
+  template:
+    metadata:
+      labels:
+        app: pavo-es-exporter
+        pavo.ai/es-client: "true"
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9114"
+    spec:
+      containers:
+        - name: exporter
+          image: {{ required "images.es_exporter" .Values.images.es_exporter }}
+          args:
+            - --es.uri=https://pavo-es-es-http.{{ .Release.Namespace }}.svc:9200
+            # Verification is on by default. --es.ssl-skip-verify=false crashloops v1.7.0.
+            - --es.ca=/etc/es-certs/ca.crt
+          env:
+            - name: ES_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: es-exporter-user
+                  key: username
+            - name: ES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: es-exporter-user
+                  key: password
+          ports:
+            - containerPort: 9114
+          volumeMounts:
+            - name: es-ca
+              mountPath: /etc/es-certs
+              readOnly: true
+      volumes:
+        - name: es-ca
+          secret:
+            secretName: pavo-es-es-http-certs-public
+---
+# Static scrape target for Prometheus; selector must match the pod labels above.
+apiVersion: v1
+kind: Service
+metadata:
+  name: pavo-es-exporter
+  labels:
+    app: pavo-es-exporter
+spec:
+  selector:
+    app: pavo-es-exporter
+  ports:
+    - name: metrics
+      port: 9114
+      targetPort: 9114
+{{- end }}

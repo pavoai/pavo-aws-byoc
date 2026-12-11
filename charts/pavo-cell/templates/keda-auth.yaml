@@ -1,0 +1,11 @@
+# Referenced by the onboarding chart's ScaledObjects. podIdentity aws resolves
+# through the KEDA operator's IRSA (keda-sqs-scaler, created by pavoInfra).
+# On BYOC this lives in the KEDA amenity as a hook; here the KEDA Helm resource
+# installs first, so its CRDs exist.
+apiVersion: keda.sh/v1alpha1
+kind: ClusterTriggerAuthentication
+metadata:
+  name: aws-sqs-queue-auth
+spec:
+  podIdentity:
+    provider: aws

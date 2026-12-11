@@ -1,0 +1,105 @@
+{{- if include "pavo.on" .Values.zitadel.enabled }}
+{{- $authHost := required "zitadel.authHost" .Values.zitadel.authHost }}
+# Extends the provisioner SA to read the handoff objects and the public cert.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: zitadel-readiness
+rules:
+  - apiGroups: [""]
+    resources: ["secrets", "configmaps"]
+    resourceNames: ["zitadel-backend-secret", "zitadel-frontend-public-config"]
+    verbs: ["get"]
+  - apiGroups: ["cert-manager.io"]
+    resources: ["certificates"]
+    resourceNames: ["zitadel-tls"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: zitadel-readiness
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: zitadel-readiness
+subjects:
+  - kind: ServiceAccount
+    name: zitadel-provisioner
+    namespace: {{ .Release.Namespace }}
+---
+# Gate after the Provision hook: internal issuer correct + handoff objects
+# present. The public cert is checked best-effort only.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pavo-zitadel-readiness
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "50"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 900
+  ttlSecondsAfterFinished: 600
+  template:
+    spec:
+      enableServiceLinks: false
+      nodeSelector:
+        node.kubernetes.io/instance-type: {{ required "workloadInstanceType" .Values.workloadInstanceType | quote }}
+      serviceAccountName: zitadel-provisioner
+      restartPolicy: Never
+      containers:
+        - name: readiness
+          image: {{ required "images.alpine_k8s" .Values.images.alpine_k8s }}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+
+              # 1. Zitadel serves the correct issuer over internal TLS.
+              #    -k: internal self-signed cert, skip-verify in-cluster.
+              echo "asserting internal issuer ..."
+              for i in $(seq 1 48); do
+                iss="$(curl -fsk --connect-timeout 3 --max-time 8 -H "Host: $AUTH_HOST" "$INTERNAL_URL/.well-known/openid-configuration" 2>/dev/null | jq -r '.issuer' || true)"
+                [ "$iss" = "https://$AUTH_HOST" ] && break
+                [ "$i" = 48 ] && { echo "FATAL: issuer not ready (got '$iss')"; exit 1; }
+                sleep 5
+              done
+              echo "issuer OK: https://$AUTH_HOST"
+
+              # 2. Ingress cert for the public host — best-effort, NON-blocking.
+              #    This cert fronts ONLY the public browser path. The api-gateway <->
+              #    Zitadel OIDC path uses the internal svc (asserted in step 1) with
+              #    the internal self-signed cert, so app correctness does not depend
+              #    on it. On standard, LE issuance hinges on external ACME + public DNS
+              #    + LE rate limits, so we must NOT couple the apply to it — we wait briefly,
+              #    log the status, and continue; cert-manager keeps retrying issuance
+              #    in the background until the browser path goes green.
+              echo "checking Certificate zitadel-tls (best-effort) ..."
+              ready=""
+              for i in $(seq 1 24); do
+                ready="$(kubectl -n "$NS" get certificate zitadel-tls -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)"
+                [ "$ready" = "True" ] && break
+                sleep 5
+              done
+              if [ "$ready" = "True" ]; then
+                echo "public cert Ready"
+              else
+                echo "WARNING: public ingress cert not Ready yet (status='$ready') — continuing; cert-manager will keep retrying. The internal OIDC path is unaffected." >&2
+              fi
+
+              # 3. Handoff objects exist (api-gateway + frontend can wire up).
+              kubectl -n "$NS" get secret zitadel-backend-secret >/dev/null
+              kubectl -n "$NS" get configmap zitadel-frontend-public-config >/dev/null
+              echo "handoff objects present"
+
+              echo "READY"
+          env:
+            - name: NS
+              value: {{ .Release.Namespace }}
+            - name: AUTH_HOST
+              value: {{ $authHost | quote }}
+            - name: INTERNAL_URL
+              value: {{ required "zitadel.internalUrl" .Values.zitadel.internalUrl | quote }}
+{{- end }}

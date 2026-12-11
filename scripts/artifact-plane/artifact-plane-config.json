@@ -80,8 +80,8 @@
       "digest": "sha256:66b384d00ef91bf466403addf640fc5205026d2a93ab6ab0e2698f33950f7228"
     },
     {
-      "source": "ghcr.io/pavoai/zitadel-provisioner@sha256:29d4197153e4621201537ea72c06631387ac143eb97bd69929a70ad224bc4ef3",
-      "digest": "sha256:29d4197153e4621201537ea72c06631387ac143eb97bd69929a70ad224bc4ef3"
+      "source": "ghcr.io/pavoai/zitadel-provisioner@sha256:4bb0d480102222bb278b9e07d53946a5b8aa32887b5c50c8b3d7993605360647",
+      "digest": "sha256:4bb0d480102222bb278b9e07d53946a5b8aa32887b5c50c8b3d7993605360647"
     },
     {
       "source": "ghcr.io/zitadel/zitadel@sha256:32834d46240c5ece9f86c5e5f706b167c2064fba76bbf9213e3494023c38ca5d",
@@ -112,7 +112,65 @@
       "name": "temporal",
       "version": "1.6.0",
       "sha256": "4ea557365bca72e635ae82fc4a93d586df238946e5d5a19eb32a8a24748449f9"
+    },
+    {
+      "source": "https://charts.external-secrets.io",
+      "name": "external-secrets",
+      "version": "0.10.4",
+      "sha256": "2044f38aefeb1b28a62d3429bb43559d54d75921f9605241c7d92e6f9b56b220"
+    },
+    {
+      "source": "https://helm.elastic.co",
+      "name": "eck-operator",
+      "version": "3.4.0",
+      "sha256": "097f44d2b9ba895495db311eecd9de9ee03d44a5d50fd6ebaf023edbb2ef3c97"
+    },
+    {
+      "source": "https://stakater.github.io/stakater-charts",
+      "name": "reloader",
+      "version": "1.1.0",
+      "sha256": "75c8661afc3609a19e177b26f1ef4e7b7402a4f3b5639a00ab108089c7d25370"
+    },
+    {
+      "source": "https://charts.jetstack.io",
+      "name": "cert-manager",
+      "version": "v1.20.1",
+      "sha256": "9ce75dbd0f8c46b4c60cc8294a1668607e49122937f9c283fc27d615c00d0733"
+    },
+    {
+      "source": "https://kedacore.github.io/charts",
+      "name": "keda",
+      "version": "2.20.1",
+      "sha256": "584c42b33427151abc03d4dd0c8c24be6c9aec96fc988dcf1559711c4dbd0d79"
+    },
+    {
+      "source": "https://aws.github.io/eks-charts",
+      "name": "aws-load-balancer-controller",
+      "version": "1.17.1",
+      "sha256": "51ed62aa261a1f5db8e51161641354cbcc5bbdc5a56f628bf0983f5588dec7c0"
+    },
+    {
+      "source": "https://prometheus-community.github.io/helm-charts",
+      "name": "prometheus",
+      "version": "29.17.0",
+      "sha256": "783d500f7ea24d3d6829882b6cf05a63433680fc75734f39e6223c333cf26e3f"
+    },
+    {
+      "source": "https://grafana.github.io/helm-charts",
+      "name": "grafana",
+      "version": "10.5.15",
+      "sha256": "c08c87969270402e7d5227edb8385af67cc32ee34817bff89773ad02303b5d79"
+    },
+    {
+      "source": "https://open-telemetry.github.io/opentelemetry-helm-charts",
+      "name": "opentelemetry-collector",
+      "version": "0.108.0",
+      "sha256": "0ea2ea90404405fd0748f6c5c09da1ce581cb166689a4671aeb98ff2c00d782b"
     }
+  ],
+  "local_charts": [
+    "charts/pavo-cell",
+    "charts/pavo-instance"
   ],
   "service_charts": {
     "api-gateway": "oci://ghcr.io/pavoai/api-gateway/api-gateway",
@@ -122,5 +180,18 @@
     "tribal-knowledge": "oci://ghcr.io/pavoai/tribal-knowledge/tribal-knowledge",
     "capability-proxy": "oci://ghcr.io/pavoai/system-and-services/capability-proxy",
     "exec-runner": "oci://ghcr.io/pavoai/system-and-services/exec-runner"
+  },
+  "installer_tools": {
+    "tag": "helm-v3.22.1-kubectl-v1.36.7-arm64",
+    "files": [
+      {
+        "url": "https://get.helm.sh/helm-v3.22.1-linux-arm64.tar.gz",
+        "sha256": "4c29e286b279d170fa048ddfc3e4e83dcd069ca9c52102766ba672d7149e694d"
+      },
+      {
+        "url": "https://dl.k8s.io/release/v1.36.7/bin/linux/arm64/kubectl",
+        "sha256": "4e83edb4cc75beae9dc7cfb42be71899d5397a7b6a2384fbe1ae163d4f544aaf"
+      }
+    ]
   }
 }

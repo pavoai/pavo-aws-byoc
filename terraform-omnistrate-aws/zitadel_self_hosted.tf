@@ -50,7 +50,7 @@ locals {
 # 32-byte Zitadel masterkey and a DB password with no URL/psql-quoting hazards.
 
 resource "kubectl_manifest" "zitadel_masterkey_generator" {
-  count = local.zitadel_count
+  count = local.zitadel_count * local.k8s
 
   yaml_body = yamlencode({
     apiVersion = "generators.external-secrets.io/v1alpha1"
@@ -78,7 +78,7 @@ resource "kubectl_manifest" "zitadel_masterkey_generator" {
 }
 
 resource "kubectl_manifest" "zitadel_db_password_generator" {
-  count = local.zitadel_count
+  count = local.zitadel_count * local.k8s
 
   yaml_body = yamlencode({
     apiVersion = "generators.external-secrets.io/v1alpha1"
@@ -107,7 +107,7 @@ resource "kubectl_manifest" "zitadel_db_password_generator" {
 # masterkey → Secret `zitadel-masterkey` (key: masterkey). Consumed by the
 # Setup Job (`zitadel setup --masterkeyFromEnv`) and the Deployment in Step 3/4.
 resource "kubectl_manifest" "zitadel_masterkey_external_secret" {
-  count = local.zitadel_count
+  count = local.zitadel_count * local.k8s
 
   yaml_body = yamlencode({
     apiVersion = "external-secrets.io/v1beta1"
@@ -172,7 +172,7 @@ resource "kubectl_manifest" "zitadel_masterkey_external_secret" {
 # (aws_db_instance.postgres kms_key_id = var.cell_kms_key_arn) — no new KMS key.
 # The Zitadel masterkey is a separate application-layer column encryption.
 resource "kubectl_manifest" "zitadel_db_credentials_external_secret" {
-  count = local.zitadel_count
+  count = local.zitadel_count * local.k8s
 
   yaml_body = yamlencode({
     apiVersion = "external-secrets.io/v1beta1"
@@ -264,7 +264,7 @@ locals {
 #                                  key — fail-hard only if truly gone).
 
 resource "kubernetes_service_account_v1" "zitadel_setup" {
-  count = local.zitadel_count
+  count = local.zitadel_count * local.k8s
   metadata {
     name      = "zitadel-setup"
     namespace = local.zitadel_namespace
@@ -272,7 +272,7 @@ resource "kubernetes_service_account_v1" "zitadel_setup" {
 }
 
 resource "kubernetes_role_v1" "zitadel_setup" {
-  count = local.zitadel_count
+  count = local.zitadel_count * local.k8s
   metadata {
     name      = "zitadel-setup"
     namespace = local.zitadel_namespace
@@ -292,7 +292,7 @@ resource "kubernetes_role_v1" "zitadel_setup" {
 }
 
 resource "kubernetes_role_binding_v1" "zitadel_setup" {
-  count = local.zitadel_count
+  count = local.zitadel_count * local.k8s
   metadata {
     name      = "zitadel-setup"
     namespace = local.zitadel_namespace
@@ -310,7 +310,7 @@ resource "kubernetes_role_binding_v1" "zitadel_setup" {
 }
 
 resource "kubernetes_job_v1" "zitadel_setup" {
-  count = local.zitadel_count
+  count = local.zitadel_count * local.k8s
 
   depends_on = [
     time_sleep.wait_for_rds,
@@ -518,7 +518,7 @@ resource "kubernetes_job_v1" "zitadel_setup" {
 # is fronted by the ingress cert (local.ingress_cluster_issuer). Key never enters
 # TF state; auto-renewed by cert-manager.
 resource "kubectl_manifest" "zitadel_selfsigned_issuer" {
-  count = local.zitadel_count
+  count = local.zitadel_count * local.k8s
   yaml_body = yamlencode({
     apiVersion = "cert-manager.io/v1"
     kind       = "Issuer"
@@ -534,7 +534,7 @@ resource "kubectl_manifest" "zitadel_selfsigned_issuer" {
 }
 
 resource "kubectl_manifest" "zitadel_internal_cert" {
-  count = local.zitadel_count
+  count = local.zitadel_count * local.k8s
   yaml_body = yamlencode({
     apiVersion = "cert-manager.io/v1"
     kind       = "Certificate"
@@ -579,7 +579,7 @@ resource "kubectl_manifest" "zitadel_internal_cert" {
 }
 
 resource "kubernetes_deployment_v1" "zitadel" {
-  count = local.zitadel_count
+  count = local.zitadel_count * local.k8s
   depends_on = [
     kubernetes_job_v1.zitadel_setup,        # DB is setup-initialized first
     kubectl_manifest.zitadel_internal_cert, # internal TLS secret exists
@@ -735,7 +735,7 @@ resource "kubernetes_deployment_v1" "zitadel" {
 }
 
 resource "kubernetes_pod_disruption_budget_v1" "zitadel" {
-  count = local.zitadel_count
+  count = local.zitadel_count * local.k8s
   metadata {
     name      = "zitadel"
     namespace = local.zitadel_namespace
@@ -749,7 +749,7 @@ resource "kubernetes_pod_disruption_budget_v1" "zitadel" {
 }
 
 resource "kubernetes_service_v1" "zitadel" {
-  count = local.zitadel_count
+  count = local.zitadel_count * local.k8s
   metadata {
     name      = "zitadel"
     namespace = local.zitadel_namespace
@@ -769,7 +769,7 @@ resource "kubernetes_service_v1" "zitadel" {
 # OIDC calls use the internal ClusterIP svc, not this ingress). pavo-nginx +
 # local.ingress_cluster_issuer (both cell-scoped, from pavo-bootstrap-aws).
 resource "kubernetes_ingress_v1" "zitadel" {
-  count = local.zitadel_count
+  count = local.zitadel_count * local.k8s
   metadata {
     name      = "zitadel"
     namespace = local.zitadel_namespace

@@ -5,9 +5,11 @@ Provisions per-instance cloud resources (RDS, ElastiCache, S3, SNS/SQS, EFS,
 workload IRSA role, per-instance K8s namespace + ExternalSecret + EFS
 StorageClass, Elastic Cloud deployment) on top of:
 
-- [`pavo-bootstrap-aws/`](../pavo-bootstrap-aws/README.md) — customer-applied
+- `pavo-bootstrap-aws/` — customer-applied
   cell-scope bootstrap (IAM boundaries, ESO/Reloader Helm, EKS access entry,
-  IngressClass, ClusterIssuers).
+  IngressClass, ClusterIssuers) on Omnistrate-built cells. On a customer-owned
+  EKS cell (`pavo-byok-aws/`), the `pavo-byok` stack, the cell Terraform and the
+  `pavo-cell` chart take its place, and it is not applied.
 - `pavo-customer-bootstrap/` — Pavo-applied customer-scope identity bootstrap
   (Zitadel org/project/OIDC app/IdPs/login policy, every identity runtime
   value this module exposes). Not included in the public review copy.
@@ -27,7 +29,9 @@ cell, in this order:
    Pavo ops captures and passes through to this module as instance-create
    `apiParameters`. That module is not in this review copy.
 
-2. **`pavo-bootstrap-aws/` once per cell** (customer-applied). Creates
+2. **`pavo-bootstrap-aws/` once per cell** (customer-applied; Omnistrate-built
+   cells only, replaced by the `pavo-byok` stack and cell on a customer-owned EKS
+   cell). Creates
    account-shared IAM boundaries, the cell-scoped EKS access entry (incl. the
    Omnistrate runner's cluster-admin access), ESO/Reloader Helm releases,
    cluster-scoped K8s resources, and the `/pavo/shared/*` +
@@ -113,7 +117,8 @@ matching. Re-scope it in the same change that enables it. To check a cell:
 kubectl -n kube-system get ds aws-node -o jsonpath='\
 {range .spec.template.spec.containers[0].env[*]}{.name}={.value}{"\n"}{end}' \
   | grep -E 'ENABLE_POD_ENI|AWS_VPC_K8S_CNI_CUSTOM_NETWORK_CFG'
-# expect: ENABLE_POD_ENI=false and AWS_VPC_K8S_CNI_CUSTOM_NETWORK_CFG=false
+# expect: ENABLE_POD_ENI=false; AWS_VPC_K8S_CNI_CUSTOM_NETWORK_CFG=false on an
+# Omnistrate-built cell, true on a customer-owned EKS cell (see below)
 
 # 2. No SecurityGroupPolicy objects (they would move pod traffic to branch ENIs)
 kubectl get securitygrouppolicies -A
@@ -139,8 +144,13 @@ aws ec2 describe-instances \
 ```
 
 Custom networking matters as well as pod ENIs: `AWS_VPC_K8S_CNI_CUSTOM_NETWORK_CFG=true`
-places pods on ENIs built from `ENIConfig` rather than the node's own, which can
-carry a different security group and break this rule the same way.
+places pods on ENIs built from `ENIConfig` rather than the node's own, and those
+ENIs carry the `ENIConfig`'s security groups if it names any. The customer-owned
+EKS cell (`pavo-byok-aws/cell/eks.tf`) turns custom networking on with `ENIConfig`s
+that name none, so pod ENIs carry the node's security groups, the cluster security
+group included, and this rule still matches. To check:
+`kubectl get eniconfigs -o jsonpath='{range .items[*]}{.metadata.name}: {.spec.securityGroups}{"\n"}{end}'`
+should list no security groups.
 
 ### Redis TLS + AUTH
 

@@ -1,0 +1,13 @@
+{{- if include "pavo.on" .Values.strictEgress.enabled }}
+# Default-deny egress except the allowlist Terraform computes (VPC, S3 gateway,
+# service CIDR, cell-published extra destinations).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pavo-strict-egress
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    {{- required "strictEgress.rulesJson" .Values.strictEgress.rulesJson | fromJsonArray | toYaml | nindent 4 }}
+{{- end }}

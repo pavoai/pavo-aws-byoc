@@ -51,6 +51,8 @@ variable "aws_microvm_worker_secret" {
 # an empty result. Keep this read independent of namespace/config writes so the
 # effective resource counts are known during planning.
 data "kubernetes_resources" "microvm_config" {
+  count = local.k8s
+
   api_version    = "v1"
   kind           = "ConfigMap"
   namespace      = var.instance_id
@@ -65,13 +67,13 @@ module "microvm_config" {
   requested_enabled = var.aws_microvm_managed_image_enabled
   publisher_image   = var.aws_microvm_publisher_image
   revision          = var.aws_microvm_image_revision
-  stored_config     = try(data.kubernetes_resources.microvm_config.objects[0].data["release.json"], "")
+  stored_config     = try(data.kubernetes_resources.microvm_config[0].objects[0].data["release.json"], "")
 }
 
 # Only non-secret release inputs are persisted. Existing namespace permissions
 # suffice; no additional customer AWS runner permissions are required.
 resource "kubernetes_config_map_v1" "microvm_config" {
-  count = local.microvm_count
+  count = local.microvm_count * local.k8s
   metadata {
     name      = "pavo-microvm-release-config"
     namespace = var.instance_id
@@ -384,7 +386,7 @@ resource "random_password" "microvm_worker_secret" {
 }
 
 resource "kubernetes_secret_v1" "microvm_worker" {
-  count = local.microvm_count
+  count = local.microvm_count * local.k8s
   metadata {
     name      = "pavo-microvm-worker-${local.microvm_release_hash}"
     namespace = var.instance_id
@@ -394,7 +396,7 @@ resource "kubernetes_secret_v1" "microvm_worker" {
 }
 
 resource "kubernetes_service_account_v1" "microvm_publisher" {
-  count = local.microvm_count
+  count = local.microvm_count * local.k8s
   metadata {
     name        = local.microvm_publisher_sa
     namespace   = var.instance_id
@@ -404,7 +406,7 @@ resource "kubernetes_service_account_v1" "microvm_publisher" {
 }
 
 resource "kubernetes_job_v1" "microvm_publisher" {
-  count = local.microvm_count
+  count = local.microvm_count * local.k8s
   metadata {
     name      = "pavo-microvm-publisher-${local.microvm_release_hash}"
     namespace = var.instance_id

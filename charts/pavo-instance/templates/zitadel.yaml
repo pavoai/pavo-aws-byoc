@@ -1,0 +1,225 @@
+{{- if include "pavo.on" .Values.zitadel.enabled }}
+{{- $authHost := required "zitadel.authHost" .Values.zitadel.authHost }}
+{{- $labels := dict "app.kubernetes.io/name" "zitadel" "app.kubernetes.io/instance" .Release.Namespace }}
+# Self-signed internal TLS: in-cluster callers reach Zitadel over real HTTPS, so
+# X-Forwarded-Proto can't be spoofed. The provisioner verifies against ca.crt.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: zitadel-selfsigned
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: zitadel-internal-tls
+spec:
+  secretName: zitadel-internal-tls
+  duration: 2160h # 90d
+  renewBefore: 360h # 15d
+  privateKey:
+    algorithm: RSA
+    size: 2048
+  dnsNames:
+    - {{ $authHost }}
+    - zitadel.{{ .Release.Namespace }}.svc
+    - zitadel.{{ .Release.Namespace }}.svc.cluster.local
+    - zitadel
+  issuerRef:
+    name: zitadel-selfsigned
+    kind: Issuer
+    group: cert-manager.io
+---
+# get on the provisioner key adds nothing: Zitadel already holds its DB and masterkey.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: zitadel
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: zitadel
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["zitadel-provisioner-credential"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: zitadel
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: zitadel
+subjects:
+  - kind: ServiceAccount
+    name: zitadel
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: zitadel
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+  annotations:
+    # Zitadel loads its cert at start; without a restart on renewal it serves
+    # the old cert while the provisioner trusts the new one.
+    secret.reloader.stakater.com/reload: zitadel-internal-tls
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      {{- toYaml $labels | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- toYaml $labels | nindent 8 }}
+    spec:
+      enableServiceLinks: false # critical: ZITADEL_PORT Service-link collision
+      nodeSelector:
+        node.kubernetes.io/instance-type: {{ required "workloadInstanceType" .Values.workloadInstanceType | quote }}
+      affinity:
+        # Soft: required could leave the 2nd replica unschedulable on a small pool.
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- toYaml $labels | nindent 20 }}
+      serviceAccountName: zitadel
+      initContainers:
+        # Install only: the Setup Job is a post-install hook and writes this key
+        # last. On upgrade it ran pre-upgrade, so the key already exists.
+        - name: wait-setup
+          image: {{ required "images.alpine_k8s" .Values.images.alpine_k8s }}
+          command: ["/bin/sh", "-c", "until kubectl get secret zitadel-provisioner-credential -o name; do sleep 5; done"]
+      containers:
+        - name: zitadel
+          image: {{ required "images.zitadel" .Values.images.zitadel }}
+          command: ["/app/zitadel", "start", "--masterkeyFromEnv"]
+          envFrom:
+            - secretRef:
+                name: zitadel-db-credentials
+          env:
+            # Machine ID: Zitadel only auto-detects RFC 1918 addresses; falls back to POD_IP.
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: ZITADEL_MASTERKEY
+              valueFrom:
+                secretKeyRef:
+                  name: zitadel-masterkey
+                  key: masterkey
+            - name: ZITADEL_DATABASE_POSTGRES_USER_SSL_MODE
+              value: "require"
+            - name: ZITADEL_EXTERNALDOMAIN
+              value: {{ $authHost | quote }}
+            - name: ZITADEL_EXTERNALPORT
+              value: "443"
+            - name: ZITADEL_EXTERNALSECURE
+              value: "true"
+            - name: ZITADEL_TLS_ENABLED
+              value: "true"
+            - name: ZITADEL_TLS_CERTPATH
+              value: "/certs/tls.crt"
+            - name: ZITADEL_TLS_KEYPATH
+              value: "/certs/tls.key"
+            # 2 replicas share the instance RDS.
+            - name: ZITADEL_DATABASE_POSTGRES_MAXOPENCONNS
+              value: "10"
+          ports:
+            - name: https
+              containerPort: 8080
+          volumeMounts:
+            - name: internal-tls
+              mountPath: /certs
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /debug/healthz
+              port: 8080
+              scheme: HTTPS
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /debug/healthz
+              port: 8080
+              scheme: HTTPS
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+      volumes:
+        - name: internal-tls
+          secret:
+            secretName: zitadel-internal-tls
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: zitadel
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      {{- toYaml $labels | nindent 6 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: zitadel
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+spec:
+  # Pinned (TF picks it from the service CIDR's static range): the Provision
+  # Job's hostAliases needs it at render time.
+  clusterIP: {{ required "zitadel.serviceClusterIP" .Values.zitadel.serviceClusterIP }}
+  selector:
+    {{- toYaml $labels | nindent 4 }}
+  ports:
+    - name: https
+      port: 8080
+      targetPort: 8080
+---
+# Public browser/OIDC path only; gRPC and api-gateway use the internal Service.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: zitadel
+  annotations:
+    cert-manager.io/cluster-issuer: {{ required "ingressClusterIssuer" .Values.ingressClusterIssuer | quote }}
+    # Zitadel serves HTTPS; nginx re-encrypts without verifying the self-signed cert.
+    nginx.ingress.kubernetes.io/backend-protocol: HTTPS
+spec:
+  ingressClassName: pavo-nginx
+  tls:
+    - hosts:
+        - {{ $authHost }}
+      secretName: zitadel-tls
+  rules:
+    - host: {{ $authHost }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: zitadel
+                port:
+                  number: 8080
+{{- end }}

@@ -58,7 +58,7 @@ locals {
 # CMK gp3 StorageClass — EBS at rest under the customer CMK
 # -----------------------------------------------------------------------------
 resource "kubernetes_storage_class_v1" "es_cmk" {
-  count = local.es_count
+  count = local.es_count * local.k8s
 
   metadata { name = local.es_storage_class }
 
@@ -82,7 +82,7 @@ resource "kubernetes_storage_class_v1" "es_cmk" {
 # TF re-apply / metadata update; only force-sync regenerates — so
 # never force-sync these, and ignore_changes guards against drift-rotation).
 resource "kubectl_manifest" "es_password_generator" {
-  for_each = local.es_users
+  for_each = local.k8s == 1 ? local.es_users : {}
 
   yaml_body = yamlencode({
     apiVersion = "generators.external-secrets.io/v1alpha1"
@@ -112,7 +112,7 @@ resource "kubectl_manifest" "es_password_generator" {
 }
 
 resource "kubectl_manifest" "es_user_external_secret" {
-  for_each = local.es_users
+  for_each = local.k8s == 1 ? local.es_users : {}
 
   yaml_body = yamlencode({
     apiVersion = "external-secrets.io/v1beta1"
@@ -170,7 +170,7 @@ resource "kubectl_manifest" "es_user_external_secret" {
 
 # Role definitions (native ES roles.yml). No secret material — safe in state.
 resource "kubernetes_secret_v1" "es_roles" {
-  count = local.es_count
+  count = local.es_count * local.k8s
 
   metadata {
     name      = "es-app-roles"
@@ -248,7 +248,7 @@ resource "aws_iam_role" "es_snapshots" {
 }
 
 resource "kubernetes_service_account_v1" "pavo_es" {
-  count = local.es_count
+  count = local.es_count * local.k8s
 
   metadata {
     name      = "pavo-es"
@@ -265,7 +265,7 @@ resource "kubernetes_service_account_v1" "pavo_es" {
 # Elasticsearch CR — single node, 0 replicas, ClusterIP-only
 # -----------------------------------------------------------------------------
 resource "kubectl_manifest" "elasticsearch" {
-  count = local.es_count
+  count = local.es_count * local.k8s
 
   yaml_body = yamlencode({
     apiVersion = "elasticsearch.k8s.elastic.co/v1"
@@ -381,7 +381,7 @@ resource "kubectl_manifest" "elasticsearch" {
 # harmless before then. Allows 9200 from es-client-labeled pods + the ECK
 # operator namespace (else reconciliation breaks).
 resource "kubectl_manifest" "es_network_policy" {
-  count = local.es_count
+  count = local.es_count * local.k8s
 
   yaml_body = yamlencode({
     apiVersion = "networking.k8s.io/v1"
@@ -428,7 +428,7 @@ resource "kubectl_manifest" "es_network_policy" {
 # (network_posture=strict) it is VPC-only, same as Grafana.
 # -----------------------------------------------------------------------------
 resource "kubectl_manifest" "kibana" {
-  count = local.es_count
+  count = local.es_count * local.k8s
 
   yaml_body = yamlencode({
     apiVersion = "kibana.k8s.elastic.co/v1"
@@ -482,7 +482,7 @@ resource "kubectl_manifest" "kibana" {
 # this file, so it ADOPTS a pre-existing "kibana" Ingress (e.g. one applied by
 # hand during testing) instead of failing the apply with "already exists".
 resource "kubectl_manifest" "kibana_ingress" {
-  count = local.es_count
+  count = local.es_count * local.k8s
 
   yaml_body = yamlencode({
     apiVersion = "networking.k8s.io/v1"
@@ -528,7 +528,7 @@ resource "kubectl_manifest" "kibana_ingress" {
 # elasticsearch_exporter — monitor-only metrics for platform Prometheus
 # -----------------------------------------------------------------------------
 resource "kubectl_manifest" "es_exporter" {
-  count = local.es_count
+  count = local.es_count * local.k8s
 
   yaml_body = yamlencode({
     apiVersion = "apps/v1"
@@ -596,7 +596,7 @@ resource "kubectl_manifest" "es_exporter" {
 # (es_mode=self_hosted). Selector is copied verbatim from the exporter
 # Deployment's pod labels; a mismatch would yield zero endpoints.
 resource "kubectl_manifest" "es_exporter_service" {
-  count = local.es_count
+  count = local.es_count * local.k8s
 
   yaml_body = yamlencode({
     apiVersion = "v1"

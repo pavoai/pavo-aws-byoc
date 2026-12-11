@@ -1,0 +1,65 @@
+{{- if include "pavo.on" .Values.temporal.enabled }}
+{{- $admin := .Values.temporal.admintools.image }}
+# Registers the intern namespace (retention reconciled each run), after the
+# schema Job. Over mTLS, so a successful connect is also the frontend SAN +
+# mTLS acceptance check.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pavo-temporal-namespace-{{ .Release.Namespace }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "30"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  # TF: 4. The frontend may sit in CrashLoopBackOff ~5 min after the schema Job.
+  backoffLimit: 8
+  ttlSecondsAfterFinished: 600
+  template:
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        node.kubernetes.io/instance-type: {{ required "workloadInstanceType" .Values.workloadInstanceType | quote }}
+      containers:
+        - name: register
+          image: "{{ required "temporal.admintools.image.repository" $admin.repository }}:{{ required "temporal.admintools.image.tag" $admin.tag }}"
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              temporal operator cluster health
+              # Create ONLY on explicit NotFound — any other describe failure
+              # (auth, transient) must fail the Job, not fall through to create.
+              if out=$(temporal operator namespace describe "$NAMESPACE" 2>&1); then
+                temporal operator namespace update --retention "$RETENTION" "$NAMESPACE"
+                echo "namespace $NAMESPACE exists; retention reconciled to $RETENTION"
+              elif echo "$out" | grep -qi "not found"; then
+                temporal operator namespace create --retention "$RETENTION" "$NAMESPACE"
+                echo "namespace $NAMESPACE created"
+              else
+                echo "namespace describe failed:" >&2
+                echo "$out" >&2
+                exit 1
+              fi
+          env:
+            - name: TEMPORAL_ADDRESS
+              value: "{{ .Values.temporal.server.config.tls.frontend.client.serverName }}:{{ .Values.temporal.server.frontend.service.port }}"
+            - name: TEMPORAL_TLS_CERT
+              value: /certs/tls.crt
+            - name: TEMPORAL_TLS_KEY
+              value: /certs/tls.key
+            - name: TEMPORAL_TLS_CA
+              value: /certs/ca.crt
+            - name: NAMESPACE
+              value: {{ required "temporal.namespace" .Values.temporal.namespace | quote }}
+            - name: RETENTION
+              value: 720h # 30d, Temporal Cloud parity
+          volumeMounts:
+            - name: admin-client-cert
+              mountPath: /certs
+              readOnly: true
+      volumes:
+        - name: admin-client-cert
+          secret:
+            secretName: temporal-admin-client-cert
+{{- end }}

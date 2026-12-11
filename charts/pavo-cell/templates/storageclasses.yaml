@@ -1,0 +1,41 @@
+# pd-balanced: alias for EBS gp3, named for the GCP convention connector PVCs use.
+# On BYOC it relies on the account's EBS default encryption, which the bootstrap
+# sets to the cell key; a BYOK cell doesn't change that account setting, so the
+# key is named here.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: pd-balanced
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "false"
+provisioner: ebs.csi.aws.com
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+parameters:
+  type: gp3
+  encrypted: "true"
+  # The cell boundary allows EBS writes only on volumes with this tag.
+  tagSpecification_1: "managed_by=pavo"
+  {{- with .Values.cellKmsKeyArn }}
+  kmsKeyId: {{ . | quote }}
+  {{- end }}
+{{- if include "pavo.on" .Values.observability.enabled }}
+---
+# CMK-encrypted gp3 for the observability PVCs (prometheus/postgres values).
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: gp3-cmk
+provisioner: ebs.csi.aws.com
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+parameters:
+  type: gp3
+  encrypted: "true"
+  # The cell boundary allows EBS writes only on volumes with this tag.
+  tagSpecification_1: "managed_by=pavo"
+  # An empty kmsKeyId would fall back to provisioner-default encryption.
+  kmsKeyId: {{ required "cellKmsKeyArn must be set when observability.enabled" .Values.cellKmsKeyArn | quote }}
+{{- end }}

@@ -146,7 +146,7 @@ resource "aws_iam_role_policy" "es_snapshots" {
 # substrate is misconfigured the Job fails and the apply fails, so a cluster
 # with no working backups is never silently shipped.
 resource "kubernetes_job_v1" "es_bootstrap" {
-  count = local.es_count
+  count = local.es_count * local.k8s
 
   metadata {
     name      = "es-bootstrap-${local.es_bootstrap_hash}"

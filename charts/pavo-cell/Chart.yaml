@@ -1,0 +1,6 @@
+apiVersion: v2
+name: pavo-cell
+description: Cell-scoped Kubernetes objects of pavo-bootstrap-aws for a BYOK cell (StorageClasses, IngressClass, ClusterIssuers, KEDA auth, in-VPC observability). Installs after the operator Helm resources whose CRDs it uses.
+type: application
+version: 0.1.4
+appVersion: "1"

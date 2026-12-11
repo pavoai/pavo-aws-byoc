@@ -1,0 +1,27 @@
+# Set by the BYOK plan spec. Comments name the pavo-bootstrap-aws input or
+# cellInfra output each value replaces. Release namespace: pavo-observability.
+
+cellKmsKeyArn: ""          # cell_kms_key_arn
+
+# Already-base64 dockerconfigjson ($secret.ghcr_dockerconfig); sanitizer pulls.
+ghcrDockerconfig: ""
+
+# In-VPC observability stack (observability.tf). The Prometheus, Grafana and OTel
+# collector releases are separate Helm resources in this namespace.
+observability:
+  enabled: true                   # enable_observability
+  postgresImage: ""               # mirrored-images.json postgres (repo:tag@digest)
+  vpcCidr: ""                     # cellInfra vpc_cidr_block
+  instanceNamespace: ""           # $sys.id
+  serviceCidr: ""                 # cellInfra service_ipv4_cidr
+  customerAlertsEnabled: false   # customer_alert_webhook_url != ""
+  customerAlertWebhookUrl: ""     # customer_alert_webhook_url
+  customerAlertCidr: ""           # customer_alert_cidr
+  pavoWebhookCidr: ""             # pavo_webhook_cidr
+  sanitizer:
+    enabled: false                # pavo_app_alerts_enabled (also needs image)
+    image: ""                     # sanitizer_image
+    pavoAlertWebhookUrl: ""       # pavo_alert_webhook_url
+    customerName: ""              # customer_name
+    cellId: ""                    # eks_cluster_name
+    awsRegion: ""

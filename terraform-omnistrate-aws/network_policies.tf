@@ -5,7 +5,7 @@
 # reach only in-VPC / endpoint destinations (RDS, Redis, EFS, the VPC interface
 # endpoints, S3 via the gateway endpoint, the Kubernetes API). Everything else —
 # the public internet, and the IMDS link-local 169.254.169.254 (not in any
-# allowed range) — is denied.
+# allowed range) — is denied. strict_internet_egress (BYOK) reopens TCP 443.
 #
 # Scope: this governs PODS IN THE STRICT INSTANCE'S WORKLOAD NAMESPACE
 # (var.instance_id). Platform/control-plane namespaces (kube-system, cert-manager,
@@ -47,8 +47,16 @@ locals {
   # cell_gates.tf documents. Splat is preferred here only because it needs no
   # guard at all: the empty tuple flattens to [], so there is no [0] to get wrong
   # if someone later edits the gate.
+  # With explicit subnets (BYOK), the VPC may hold the customer's other
+  # workloads: only Pavo's node and pod subnets, not the whole VPC.
+  _strict_subnet_ids = length(local._explicit_private_subnet_ids) == 0 ? [] : concat(
+    local._explicit_private_subnet_ids,
+    [for s in split(",", var.pod_subnet_ids) : trimspace(s) if trimspace(s) != ""],
+  )
   strict_egress_cidrs = concat(
-    data.aws_vpc.eks.cidr_block_associations[*].cidr_block,
+    length(local._strict_subnet_ids) > 0
+    ? [for s in data.aws_subnet.strict_egress : s.cidr_block]
+    : data.aws_vpc.eks.cidr_block_associations[*].cidr_block,
     flatten(data.aws_prefix_list.s3[*].cidr_blocks),
     data.aws_eks_cluster.primary.kubernetes_network_config[*].service_ipv4_cidr,
   )
@@ -68,6 +76,11 @@ locals {
 #
 # If that statement is ever narrowed to scope="boundary", this data source loses
 # its permission and EVERY strict plan fails before the policy is created.
+data "aws_subnet" "strict_egress" {
+  for_each = local.strict_count == 1 ? toset(local._strict_subnet_ids) : toset([])
+  id       = each.value
+}
+
 data "aws_prefix_list" "s3" {
   count = local.strict_count
   filter {
@@ -76,10 +89,55 @@ data "aws_prefix_list" "s3" {
   }
 }
 
+variable "strict_internet_egress" {
+  description = <<-EOT
+    Under strict, also allow TCP 443 to any address. For a customer network that
+    serves AWS APIs and SaaS through its own endpoints or NAT and controls egress
+    itself (BYOK). IMDS (port 80) stays denied.
+  EOT
+  type        = bool
+  default     = false
+}
+
+locals {
+  # Egress rules of pavo-strict-egress; the pavo-instance chart gets the same list.
+  strict_egress_rules = concat(
+    [
+      # In-VPC + S3-gateway + Kubernetes service ranges (all ports). Under the
+      # VPC CNI this also covers DNS and same-namespace pod-to-pod, since pod
+      # IPs are VPC IPs — a separate kube-system/podSelector rule would be dead
+      # weight. The one case it does NOT cover is a NodeLocal DNS cache, which
+      # answers on a link-local address: a live cell reads /etc/resolv.conf in a
+      # strict pod and, if a node-local resolver is in use, adds exactly that
+      # /32 here (never a broad link-local exception, which would reopen IMDS
+      # 169.254.169.254).
+      { to = [for cidr in local.strict_egress_cidrs : { ipBlock = { cidr = cidr } }] },
+    ],
+    # Customer-network destinations published by the cell (pavo-bootstrap-aws
+    # strict_egress_extra_destinations): the customer's outbound proxy, or an
+    # on-premises range such as a self-hosted Confluence. One rule per entry,
+    # opening only that CIDR and only its listed TCP ports. Read from the cell,
+    # not an instance parameter, so the list itself never depends on instance
+    # parameters (the policy as a whole is still created only when
+    # network_posture is strict, via local.strict_count). Routing to the
+    # destination is the customer's network; this only opens the policy.
+    [
+      for d in local.strict_egress_extra_destinations : {
+        to    = [{ ipBlock = { cidr = d.cidr } }]
+        ports = [for p in d.ports : { protocol = "TCP", port = p }]
+      }
+    ],
+    var.strict_internet_egress ? [{
+      to    = [{ ipBlock = { cidr = "0.0.0.0/0" } }]
+      ports = [{ protocol = "TCP", port = 443 }]
+    }] : [],
+  )
+}
+
 # Default-deny egress + allowlist for the instance workload namespace. A single
 # all-pods Egress policy with an explicit allow set == default-deny-except-allowed.
 resource "kubectl_manifest" "strict_egress" {
-  count = local.strict_count
+  count = local.strict_count * local.k8s
 
   # Fail-fast on the cell capability a strict instance cannot work without,
   # naming the pavo-bootstrap-aws flag the operator has to flip. Same shape as
@@ -115,33 +173,7 @@ resource "kubectl_manifest" "strict_egress" {
     spec = {
       podSelector = {}
       policyTypes = ["Egress"]
-      egress = concat(
-        [
-          # In-VPC + S3-gateway + Kubernetes service ranges (all ports). Under the
-          # VPC CNI this also covers DNS and same-namespace pod-to-pod, since pod
-          # IPs are VPC IPs — a separate kube-system/podSelector rule would be dead
-          # weight. The one case it does NOT cover is a NodeLocal DNS cache, which
-          # answers on a link-local address: a live cell reads /etc/resolv.conf in a
-          # strict pod and, if a node-local resolver is in use, adds exactly that
-          # /32 here (never a broad link-local exception, which would reopen IMDS
-          # 169.254.169.254).
-          { to = [for cidr in local.strict_egress_cidrs : { ipBlock = { cidr = cidr } }] },
-        ],
-        # Customer-network destinations published by the cell (pavo-bootstrap-aws
-        # strict_egress_extra_destinations): the customer's outbound proxy, or an
-        # on-premises range such as a self-hosted Confluence. One rule per entry,
-        # opening only that CIDR and only its listed TCP ports. Read from the cell,
-        # not an instance parameter, so the list itself never depends on instance
-        # parameters (the policy as a whole is still created only when
-        # network_posture is strict, via local.strict_count). Routing to the
-        # destination is the customer's network; this only opens the policy.
-        [
-          for d in local.strict_egress_extra_destinations : {
-            to    = [{ ipBlock = { cidr = d.cidr } }]
-            ports = [for p in d.ports : { protocol = "TCP", port = p }]
-          }
-        ],
-      )
+      egress      = local.strict_egress_rules
     }
   })
 

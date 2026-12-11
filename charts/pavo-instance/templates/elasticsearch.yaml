@@ -1,0 +1,198 @@
+{{- if include "pavo.on" .Values.elasticsearch.enabled }}
+{{- $es := .Values.elasticsearch }}
+{{- $users := dict
+  "es-app-user" (dict "generator" "es-app-pw" "username" "pavo_app" "role" "pavo_app_runtime")
+  "es-bootstrap-user" (dict "generator" "es-bootstrap-pw" "username" "pavo_bootstrap" "role" "pavo_es_bootstrap")
+  "es-exporter-user" (dict "generator" "es-exporter-pw" "username" "pavo_exporter" "role" "pavo_es_exporter") }}
+# EBS at rest under the customer CMK.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: {{ required "elasticsearch.storageClassName" $es.storageClassName }}
+provisioner: ebs.csi.aws.com
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+parameters:
+  type: gp3
+  encrypted: "true"
+  # The cell boundary allows EBS writes only on volumes with this tag.
+  tagSpecification_1: "managed_by=pavo"
+  kmsKeyId: {{ required "elasticsearch.kmsKeyArn" $es.kmsKeyArn | quote }}
+{{- range $name, $u := $users }}
+---
+# Generated in-cluster, never in Terraform/Helm state. refreshInterval "0" =
+# generate once: any spec/metadata edit here may regenerate the password.
+apiVersion: generators.external-secrets.io/v1alpha1
+kind: Password
+metadata:
+  name: {{ $u.generator }}
+spec:
+  length: 32
+  digits: 6
+  symbols: 0
+  noUpper: false
+  allowRepeat: true
+---
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata:
+  name: {{ $name }}
+spec:
+  refreshInterval: "0"
+  target:
+    name: {{ $name }}
+    creationPolicy: Owner
+    template:
+      type: kubernetes.io/basic-auth
+      data:
+        username: {{ $u.username }}
+        password: "{{ `{{ .password }}` }}"
+        roles: {{ $u.role }}
+  dataFrom:
+    - sourceRef:
+        generatorRef:
+          apiVersion: generators.external-secrets.io/v1alpha1
+          kind: Password
+          name: {{ $u.generator }}
+{{- end }}
+---
+# Native ES role definitions; no secret material.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: es-app-roles
+type: Opaque
+stringData:
+  roles.yml: |
+    "pavo_app_runtime":
+      "cluster":
+      - "monitor"
+      - "manage_index_templates"
+      "indices":
+      - "names":
+        - "*"
+        "privileges":
+        - "read"
+        - "write"
+        - "create_index"
+        - "view_index_metadata"
+    "pavo_es_bootstrap":
+      "cluster":
+      - "monitor"
+      - "manage_slm"
+      - "cluster:admin/repository/*"
+      - "cluster:admin/snapshot/*"
+    "pavo_es_exporter":
+      "cluster":
+      - "monitor"
+      "indices":
+      - "names":
+        - "*"
+        "privileges":
+        - "monitor"
+        - "view_index_metadata"
+---
+# Snapshot IRSA identity; the role trusts only this ServiceAccount.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pavo-es
+  annotations:
+    eks.amazonaws.com/role-arn: {{ required "elasticsearch.snapshotRoleArn" $es.snapshotRoleArn | quote }}
+---
+apiVersion: elasticsearch.k8s.elastic.co/v1
+kind: Elasticsearch
+metadata:
+  name: pavo-es
+spec:
+  version: {{ required "elasticsearch.version" $es.version | quote }}
+  image: {{ required "images.elasticsearch" .Values.images.elasticsearch }}
+  auth:
+    fileRealm:
+      {{- range $name, $_ := $users }}
+      - secretName: {{ $name }}
+      {{- end }}
+    roles:
+      - secretName: es-app-roles
+  http:
+    # ClusterIP only, never a public LB/Ingress (data residency).
+    service:
+      spec:
+        type: ClusterIP
+  nodeSets:
+    - name: default
+      count: 1
+      podTemplate:
+        spec:
+          serviceAccountName: pavo-es
+          automountServiceAccountToken: true
+          containers:
+            - name: elasticsearch
+              # Guaranteed QoS; ECK sizes heap <=50% RAM.
+              resources:
+                requests:
+                  memory: 2Gi
+                  cpu: "1"
+                limits:
+                  memory: 2Gi
+                  cpu: "1"
+              # Web-identity token for the S3 repository plugin (snapshots).
+              env:
+                - name: AWS_ROLE_ARN
+                  value: {{ $es.snapshotRoleArn | quote }}
+                - name: AWS_WEB_IDENTITY_TOKEN_FILE
+                  value: /usr/share/elasticsearch/config/repository-s3/aws-web-identity-token-file
+              volumeMounts:
+                - name: aws-iam-token
+                  mountPath: /usr/share/elasticsearch/config/repository-s3
+                  readOnly: true
+          volumes:
+            - name: aws-iam-token
+              projected:
+                sources:
+                  - serviceAccountToken:
+                      audience: sts.amazonaws.com
+                      expirationSeconds: 86400
+                      path: aws-web-identity-token-file
+      volumeClaimTemplates:
+        - metadata:
+            name: elasticsearch-data
+          spec:
+            accessModes: [ReadWriteOnce]
+            storageClassName: {{ $es.storageClassName }}
+            resources:
+              requests:
+                storage: 50Gi
+---
+# ES-scoped ingress only, no namespace-wide default-deny. ECK operator namespace
+# must reach 9200 or reconciliation breaks.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pavo-es-allow
+spec:
+  podSelector:
+    matchLabels:
+      elasticsearch.k8s.elastic.co/cluster-name: pavo-es
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              pavo.ai/es-client: "true"
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: elastic-system
+      ports:
+        - protocol: TCP
+          port: 9200
+    # Transport: ES pods only.
+    - from:
+        - podSelector:
+            matchLabels:
+              elasticsearch.k8s.elastic.co/cluster-name: pavo-es
+      ports:
+        - protocol: TCP
+          port: 9300
+{{- end }}

@@ -1,0 +1,842 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::LanguageExtensions
+Description: >-
+  Pavo BYOK cell. Omnistrate assumes two roles here by web identity (no keys): the
+  cell role builds EKS in your VPC, the instance role each instance's data stores.
+  Also: their boundaries, the workload boundary, /pavo SSM parameters, optional S3
+  and Snowflake endpoints.
+
+Parameters:
+  OIDCIssuerURL:
+    Type: String
+    Default: https://oidc.eks.us-east-2.amazonaws.com/id/5D798729781E94EDEA21D2EF163EDA3A
+    Description: terraform_identity_oidc_issuer_url output.
+    AllowedPattern: "^https://[^/]+(/.*)?$"
+  Subject:
+    Type: String
+    Description: terraform_identity_subject output.
+    AllowedPattern: "^system:serviceaccount:[a-z0-9-]+:[a-z0-9-]+$"
+  Audience:
+    Type: String
+    Default: https://kubernetes.default.svc
+    Description: terraform_identity_audience output.
+  ExistingOIDCProviderArn:
+    Type: String
+    Default: ""
+    Description: >-
+      IAM OIDC provider that already exists for OIDCIssuerURL (one per issuer
+      per account). It must list Audience as a client ID. Empty = create it.
+    AllowedPattern: "^$|^arn:aws:iam::[0-9]{12}:oidc-provider/.+$"
+  KmsKeyArn:
+    Type: String
+    Description: >-
+      Cell CMK key ARN, not an alias (cell_kms_key_arn). Key requirements:
+      README "Cell KMS key".
+    AllowedPattern: "^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+$"
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: >-
+      VPC of the cell's subnets, in this account or shared from another (RAM).
+      Instances and security groups can be created only here. With a shared VPC,
+      leave S3GatewayRouteTableIds and the Snowflake parameters empty.
+  CellName:
+    Type: String
+    Default: pavo-cell
+    Description: The cell's cluster name (cellInfra cell_name). Names the /pavo/cells/<cell> parameters.
+    AllowedPattern: "^pavo-[a-z0-9-]{1,30}[a-z0-9]$"
+  NetworkPosture:
+    Type: String
+    Default: standard
+    AllowedValues: [standard, strict]
+    Description: The deployment's network_posture. Selects the posture-only boundary statements.
+  ConnectorAssumableRoleArns:
+    Type: String
+    Default: ""
+    Description: >-
+      Your roles that Pavo's connectors assume, as a JSON array of exact
+      role ARNs (["arn:aws:iam::<account>:role/<name>"]). Empty = no parameter.
+  StrictEgressExtraDestinations:
+    Type: String
+    Default: ""
+    Description: >-
+      Extra strict-posture egress destinations, as a JSON array of
+      {"cidr", "ports", "description"} (IPv4, /16 or narrower). Empty = no parameter.
+  S3GatewayRouteTableIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: Route tables of the cell's node and pod subnets. Empty = no S3 gateway endpoint.
+  SnowflakeVpceServiceName:
+    Type: String
+    Default: ""
+    Description: Snowflake PrivateLink endpoint service name. Empty = no Snowflake PrivateLink.
+    AllowedPattern: "^$|^com\\.amazonaws\\.vpce\\.[a-z0-9-]+\\.vpce-svc-[0-9a-f]+$"
+  SnowflakeSubnetIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >-
+      One cell private subnet per Availability Zone the Snowflake endpoint service
+      supports (aws ec2 describe-vpc-endpoint-services --service-names <name>).
+  SnowflakeHostnames:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >-
+      Snowflake PrivateLink hostnames, lowercase: privatelink-account-url and
+      regionless-privatelink-account-url. Unused when SnowflakeManageDns is false.
+  SnowflakeManageDns:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Create the privatelink.snowflakecomputing.com private hosted zone in VpcId.
+  VpcCidrs:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >-
+      Every CIDR block of VpcId, primary first (pod IPs can come from a secondary
+      block). Required with Snowflake PrivateLink.
+
+Conditions:
+  CreateOIDCProvider: !Equals [!Ref ExistingOIDCProviderArn, ""]
+  IsStandardPosture: !Equals [!Ref NetworkPosture, standard]
+  IsStrictPosture: !Equals [!Ref NetworkPosture, strict]
+  HasConnectorRoles: !Not [!Equals [!Ref ConnectorAssumableRoleArns, ""]]
+  HasStrictEgressExtras: !Not [!Equals [!Ref StrictEgressExtraDestinations, ""]]
+  HasS3Gateway: !Not [!Equals [!Join ["", !Ref S3GatewayRouteTableIds], ""]]
+  HasSnowflake: !Not [!Equals [!Ref SnowflakeVpceServiceName, ""]]
+  SnowflakeDns: !And [!Condition HasSnowflake, !Equals [!Ref SnowflakeManageDns, "true"]]
+
+Resources:
+  OIDCProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateOIDCProvider
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Url: !Ref OIDCIssuerURL
+      ClientIdList:
+        - !Ref Audience
+
+  CellRoleBoundary:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: omnistrate-pavo-cell-boundary
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: Infra
+            Effect: Allow
+            Action: [ec2:Describe*, ec2:GetSecurityGroupsForVpc,
+              ec2:CreateNetworkInterface, ec2:DeleteNetworkInterface,
+              ec2:AttachNetworkInterface, ec2:DetachNetworkInterface, ec2:ModifyNetworkInterfaceAttribute,
+              ec2:AssignPrivateIpAddresses, ec2:UnassignPrivateIpAddresses, ec2:AssignIpv6Addresses,
+              ec2:UnassignIpv6Addresses, elasticloadbalancing:Describe*, autoscaling:Describe*,
+              elasticfilesystem:Describe*, ecr:Get*, ecr:Describe*, ecr:List*, ecr:BatchGet*, ecr:BatchCheck*,
+              eks:Describe*, eks:List*, eks-auth:AssumeRoleForPodIdentity, iam:CreateServiceLinkedRole]
+            Resource: "*"
+          - Sid: SgCreateInVpc
+            Effect: Allow
+            Action: ec2:CreateSecurityGroup
+            Resource:
+              - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:*:vpc/${VpcId}
+              - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*
+          - Sid: DenyEc2OutsideVpc
+            Effect: Deny
+            Action: ec2:*
+            Resource: "*"
+            Condition:
+              ArnNotEquals:
+                ec2:Vpc: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:*:vpc/${VpcId}
+              "Null":
+                ec2:Vpc: "false"
+          - Sid: Ec2TagOnCreate
+            Effect: Allow
+            Action: ec2:CreateTags
+            Resource: "*"
+            Condition:
+              "Null":
+                ec2:CreateAction: "false"
+          - Sid: Ec2TagEnis
+            Effect: Allow
+            Action: [ec2:CreateTags, ec2:DeleteTags]
+            Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*
+          - Sid: SgManageLb
+            Effect: Allow
+            Action: [ec2:AuthorizeSecurityGroupIngress, ec2:RevokeSecurityGroupIngress,
+              ec2:DeleteSecurityGroup, ec2:CreateTags, ec2:DeleteTags]
+            Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*
+            Condition:
+              StringEquals:
+                aws:ResourceTag/elbv2.k8s.aws/cluster: !Ref CellName
+          - Sid: SgRulesClusterSg
+            Effect: Allow
+            Action: [ec2:AuthorizeSecurityGroupIngress, ec2:RevokeSecurityGroupIngress]
+            Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*
+            Condition:
+              StringEquals:
+                aws:ResourceTag/aws:eks:cluster-name: !Ref CellName
+          - Sid: EbsCreate
+            Effect: Allow
+            Action: ec2:CreateVolume
+            Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*
+            Condition:
+              StringEquals:
+                aws:RequestTag/managed_by: pavo
+              Bool:
+                ec2:Encrypted: "true"
+          - Sid: EbsManage
+            Effect: Allow
+            Action: [ec2:DeleteVolume, ec2:ModifyVolume, ec2:AttachVolume, ec2:DetachVolume]
+            Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*
+            Condition:
+              StringEquals:
+                aws:ResourceTag/managed_by: pavo
+          - Sid: EbsAttachToInstance
+            Effect: Allow
+            Action: [ec2:AttachVolume, ec2:DetachVolume]
+            Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+          - Sid: DenyForeignUserData
+            Effect: Deny
+            Action: ec2:DescribeInstanceAttribute
+            Resource: "*"
+            Condition:
+              StringNotLike:
+                aws:ResourceTag/pavo.ai/cell: pavo-*
+          - Sid: ElbCreate
+            Effect: Allow
+            Action: [elasticloadbalancing:CreateLoadBalancer, elasticloadbalancing:CreateTargetGroup]
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:RequestTag/elbv2.k8s.aws/cluster: !Ref CellName
+          - Sid: ElbManageOwn
+            Effect: Allow
+            Action: [elasticloadbalancing:DeleteLoadBalancer,
+              elasticloadbalancing:ModifyLoadBalancerAttributes, elasticloadbalancing:SetSecurityGroups,
+              elasticloadbalancing:SetSubnets,
+              elasticloadbalancing:CreateListener, elasticloadbalancing:DeleteListener,
+              elasticloadbalancing:ModifyListener, elasticloadbalancing:ModifyListenerAttributes,
+              elasticloadbalancing:AddListenerCertificates, elasticloadbalancing:RemoveListenerCertificates,
+              elasticloadbalancing:DeleteTargetGroup,
+              elasticloadbalancing:ModifyTargetGroup, elasticloadbalancing:ModifyTargetGroupAttributes,
+              elasticloadbalancing:RegisterTargets, elasticloadbalancing:DeregisterTargets]
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:ResourceTag/elbv2.k8s.aws/cluster: !Ref CellName
+          - Sid: ElbTagOwn
+            Effect: Allow
+            Action: [elasticloadbalancing:AddTags, elasticloadbalancing:RemoveTags]
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:ResourceTag/elbv2.k8s.aws/cluster: !Ref CellName
+              "Null":
+                aws:RequestTag/elbv2.k8s.aws/cluster: "true"
+          - Sid: ElbTagOnCreate
+            Effect: Allow
+            Action: elasticloadbalancing:AddTags
+            Resource: "*"
+            Condition:
+              "Null":
+                elasticloadbalancing:CreateAction: "false"
+          - Sid: EfsAccessPoints
+            Effect: Allow
+            Action: elasticfilesystem:CreateAccessPoint
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:ResourceTag/managed_by: pavo
+          - Sid: EfsAccessPointTagOnCreate
+            Effect: Allow
+            Action: elasticfilesystem:TagResource
+            Resource: "*"
+            Condition:
+              "Null":
+                elasticfilesystem:CreateAction: "false"
+          - Sid: EfsDeleteAccessPoints
+            Effect: Allow
+            Action: elasticfilesystem:DeleteAccessPoint
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:ResourceTag/efs.csi.aws.com/cluster: "true"
+          - Sid: DenyAccountEcr
+            Effect: Deny
+            Action: ecr:*
+            Resource: !Sub arn:${AWS::Partition}:ecr:*:${AWS::AccountId}:repository/*
+          - Sid: EfsClient
+            Effect: Allow
+            Action: [elasticfilesystem:ClientMount, elasticfilesystem:ClientWrite]
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:ResourceTag/managed_by: pavo
+          - Sid: KmsUse
+            Effect: Allow
+            Action: [kms:Encrypt, kms:Decrypt, kms:ReEncrypt*, kms:GenerateDataKey*, kms:DescribeKey]
+            Resource: !Ref KmsKeyArn
+          - Sid: KmsGrantsForAws
+            Effect: Allow
+            Action: [kms:CreateGrant, kms:ListGrants, kms:RevokeGrant]
+            Resource: !Ref KmsKeyArn
+            Condition:
+              Bool:
+                kms:GrantIsForAWSResource: "true"
+          # The agent installer reads its client key once at boot.
+          - Sid: AgentInstallSecretRead
+            Effect: Allow
+            Action: secretsmanager:GetSecretValue
+            Resource: !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:pavo-*-agent-install-*
+            Condition:
+              ArnLike:
+                aws:PrincipalArn: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/pavo-cell/pavo-*-agent-installer
+          - !If
+            - IsStrictPosture
+            - Sid: DenyInternetFacingLb
+              Effect: Deny
+              Action: elasticloadbalancing:CreateLoadBalancer
+              Resource: "*"
+              Condition:
+                StringEquals:
+                  elasticloadbalancing:Scheme: internet-facing
+            - !Ref AWS::NoValue
+
+  CellTerraformRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: omnistrate-pavo-byok-cell
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument: !Sub
+        - |
+          {
+            "Version": "2012-10-17",
+            "Statement": [{
+              "Effect": "Allow",
+              "Principal": {"Federated": "${ProviderArn}"},
+              "Action": "sts:AssumeRoleWithWebIdentity",
+              "Condition": {"StringEquals": {"${IssuerHost}:sub": "${Subject}", "${IssuerHost}:aud": "${Audience}"}}
+            }]
+          }
+        - ProviderArn: !If [CreateOIDCProvider, !GetAtt OIDCProvider.Arn, !Ref ExistingOIDCProviderArn]
+          IssuerHost: !Select [1, !Split ["https://", !Ref OIDCIssuerURL]]
+      Policies:
+        - PolicyName: pavo-byok-cell
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Read
+                Effect: Allow
+                Action: [ec2:Describe*, eks:Describe*, eks:List*, iam:GetOpenIDConnectProvider,
+                  logs:DescribeLogGroups, logs:ListTagsForResource, sts:GetCallerIdentity]
+                Resource: "*"
+              - Sid: DenyForeignUserData
+                Effect: Deny
+                Action: ec2:DescribeInstanceAttribute
+                Resource: "*"
+                Condition:
+                  StringNotLike:
+                    aws:ResourceTag/pavo.ai/cell: pavo-*
+              - Sid: SelfAndServiceLinkedRead
+                Effect: Allow
+                Action: iam:GetRole
+                Resource:
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/omnistrate-pavo-byok-cell
+                  # Also path-less: how IAM sees it before it exists.
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*AWSServiceRoleForAmazonEKSNodegroup
+              - Sid: AmiLookups
+                Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}::parameter/aws/service/*
+              - Sid: Eks
+                Effect: Allow
+                Action: eks:*
+                Resource:
+                  - !Sub arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:cluster/pavo-*
+                  - !Sub arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:nodegroup/pavo-*
+                  - !Sub arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:addon/pavo-*
+                  - !Sub arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:access-entry/pavo-*
+              - Sid: Ec2CreateInVpc
+                Effect: Allow
+                Action: ec2:RunInstances
+                Resource:
+                  # Any owner: RAM-shared subnets.
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:*:subnet/*
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*
+                Condition:
+                  ArnEquals:
+                    ec2:Vpc: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:*:vpc/${VpcId}
+              - Sid: Ec2CreateSecurityGroupVpc
+                Effect: Allow
+                Action: ec2:CreateSecurityGroup
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:*:vpc/${VpcId}
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*
+              - Sid: Ec2LaunchInstance
+                Effect: Allow
+                Action: ec2:RunInstances
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+              - Sid: Ec2LaunchEncryptedVolumes
+                Effect: Allow
+                Action: ec2:RunInstances
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*
+                Condition:
+                  Bool:
+                    ec2:Encrypted: "true"
+              - Sid: Ec2LaunchAmazonImages
+                Effect: Allow
+                Action: ec2:RunInstances
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}::image/*
+                Condition:
+                  StringEquals:
+                    ec2:Owner: amazon
+              - Sid: Ec2LaunchOwnTemplates
+                Effect: Allow
+                Action: ec2:RunInstances
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/*
+                Condition:
+                  StringLike:
+                    aws:ResourceTag/pavo.ai/cell: !Sub pavo-*
+              - Sid: Ec2CreateLaunchTemplates
+                Effect: Allow
+                Action: ec2:CreateLaunchTemplate
+                Resource: "*"
+                Condition:
+                  StringLike:
+                    aws:RequestTag/pavo.ai/cell: !Sub pavo-*
+              - Sid: Ec2LaunchTemplateVersions
+                Effect: Allow
+                Action: ec2:CreateLaunchTemplateVersion
+                Resource: "*"
+                Condition:
+                  StringLike:
+                    aws:ResourceTag/pavo.ai/cell: !Sub pavo-*
+              - Sid: Ec2TagOnCreate
+                Effect: Allow
+                Action: ec2:CreateTags
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    ec2:CreateAction:
+                      - CreateSecurityGroup
+                      - CreateLaunchTemplate
+                      - CreateLaunchTemplateVersion
+                      - RunInstances
+                      - AuthorizeSecurityGroupIngress
+                      - AuthorizeSecurityGroupEgress
+              - Sid: Ec2SgRules
+                Effect: Allow
+                Action: [ec2:AuthorizeSecurityGroupIngress, ec2:AuthorizeSecurityGroupEgress,
+                  ec2:RevokeSecurityGroupIngress, ec2:RevokeSecurityGroupEgress, ec2:ModifySecurityGroupRules]
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group-rule/*
+              - Sid: Ec2ManageOwn
+                Effect: Allow
+                Action: [ec2:AuthorizeSecurityGroupIngress, ec2:AuthorizeSecurityGroupEgress,
+                  ec2:RevokeSecurityGroupIngress, ec2:RevokeSecurityGroupEgress, ec2:DeleteSecurityGroup,
+                  ec2:ModifyLaunchTemplate, ec2:DeleteLaunchTemplate, ec2:DeleteLaunchTemplateVersions,
+                  ec2:TerminateInstances, ec2:ModifyInstanceAttribute, ec2:ModifyInstanceMetadataOptions,
+                  ec2:CreateTags, ec2:DeleteTags]
+                Resource: "*"
+                Condition:
+                  StringLike:
+                    aws:ResourceTag/pavo.ai/cell: !Sub pavo-*
+              - Sid: ClusterSgIngress
+                Effect: Allow
+                Action: [ec2:AuthorizeSecurityGroupIngress, ec2:RevokeSecurityGroupIngress]
+                Resource: "*"
+                Condition: {StringEquals: {"aws:ResourceTag/aws:eks:cluster-name": !Ref CellName}}
+              - Sid: IamCreateBoundedRole
+                Effect: Allow
+                Action: iam:CreateRole
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/pavo-cell/pavo-*
+                Condition:
+                  StringEquals:
+                    iam:PermissionsBoundary: !Ref CellRoleBoundary
+              - Sid: IamBoundedRoleWrites
+                Effect: Allow
+                Action: [iam:PutRolePermissionsBoundary, iam:PutRolePolicy, iam:DeleteRolePolicy,
+                  iam:AttachRolePolicy, iam:DetachRolePolicy]
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/pavo-cell/pavo-*
+                Condition:
+                  StringEquals:
+                    iam:PermissionsBoundary: !Ref CellRoleBoundary
+              - Sid: IamCreateOwn
+                Effect: Allow
+                Action: [iam:CreatePolicy, iam:CreateInstanceProfile, iam:TagRole, iam:TagPolicy,
+                  iam:TagInstanceProfile]
+                Resource:
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/pavo-cell/pavo-*
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/pavo-cell/pavo-*
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:instance-profile/pavo-cell/pavo-*
+              - Sid: IamWriteOwn
+                Effect: Allow
+                Action: [iam:DeleteRole, iam:UntagRole, iam:UpdateAssumeRolePolicy, iam:DeletePolicy,
+                  iam:CreatePolicyVersion, iam:DeletePolicyVersion, iam:UntagPolicy,
+                  iam:DeleteInstanceProfile, iam:AddRoleToInstanceProfile, iam:RemoveRoleFromInstanceProfile,
+                  iam:UntagInstanceProfile]
+                Resource:
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/pavo-cell/pavo-*
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/pavo-cell/pavo-*
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:instance-profile/pavo-cell/pavo-*
+              - Sid: IamReadOwn
+                Effect: Allow
+                Action: [iam:GetRole, iam:GetRolePolicy, iam:ListRolePolicies, iam:ListAttachedRolePolicies,
+                  iam:ListInstanceProfilesForRole, iam:GetPolicy, iam:GetPolicyVersion,
+                  iam:ListPolicyVersions, iam:GetInstanceProfile]
+                Resource:
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/pavo-cell/pavo-*
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/pavo-cell/pavo-*
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:instance-profile/pavo-cell/pavo-*
+              - Sid: IamPassOwnRoles
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/pavo-cell/pavo-*
+                Condition:
+                  StringEquals:
+                    iam:PassedToService:
+                      - eks.amazonaws.com
+                      - ec2.amazonaws.com
+              - Sid: DenyWorkloadBoundaryWrites
+                Effect: Deny
+                NotAction: ["iam:Get*", "iam:List*"]
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/pavo-permission-boundary-*
+              - Sid: DenyInstanceRoleWrites
+                Effect: Deny
+                NotAction: ["iam:Get*", "iam:List*"]
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/managed_by: pavo
+              # Create-with-tags needs no Tag permission.
+              - Sid: IamClusterOidcProviderCreate
+                Effect: Allow
+                Action: iam:CreateOpenIDConnectProvider
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/oidc.eks.${AWS::Region}.amazonaws.com/*
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/pavo.ai/cell: !Ref CellName
+              - Sid: IamClusterOidcProvider
+                Effect: Allow
+                Action: [iam:DeleteOpenIDConnectProvider, iam:TagOpenIDConnectProvider,
+                  iam:UntagOpenIDConnectProvider, iam:UpdateOpenIDConnectProviderThumbprint]
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/oidc.eks.${AWS::Region}.amazonaws.com/*
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/pavo.ai/cell: !Ref CellName
+              - Sid: ServiceLinkedRoles
+                Effect: Allow
+                Action: iam:CreateServiceLinkedRole
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    iam:AWSServiceName:
+                      - eks.amazonaws.com
+                      - eks-nodegroup.amazonaws.com
+                      - autoscaling.amazonaws.com
+              - Sid: ClusterLogGroup
+                Effect: Allow
+                Action: [logs:CreateLogGroup, logs:DeleteLogGroup, logs:PutRetentionPolicy, logs:TagResource,
+                  logs:UntagResource, logs:TagLogGroup, logs:AssociateKmsKey]
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/eks/pavo-*
+              - Sid: AgentInstallSecret
+                Effect: Allow
+                Action: [secretsmanager:CreateSecret, secretsmanager:DeleteSecret,
+                  secretsmanager:DescribeSecret, secretsmanager:GetResourcePolicy,
+                  secretsmanager:GetSecretValue, secretsmanager:PutSecretValue, secretsmanager:UpdateSecret,
+                  secretsmanager:TagResource, secretsmanager:UntagResource]
+                Resource: !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:pavo-*-agent-install-*
+        - PolicyName: pavo-byok-cell-kms
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: kms:DescribeKey
+                Resource: !Ref KmsKeyArn
+              - Effect: Allow
+                Action: kms:CreateGrant
+                Resource: !Ref KmsKeyArn
+                Condition:
+                  Bool:
+                    kms:GrantIsForAWSResource: "true"
+              - Effect: Allow
+                Action: [kms:GenerateDataKeyWithoutPlaintext, kms:ReEncrypt*]
+                Resource: !Ref KmsKeyArn
+                Condition:
+                  StringEquals:
+                    kms:ViaService:
+                      - !Sub ec2.${AWS::Region}.amazonaws.com
+                      - !Sub eks.${AWS::Region}.amazonaws.com
+              - Effect: Allow
+                Action: [kms:GenerateDataKey, kms:Decrypt]
+                Resource: !Ref KmsKeyArn
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub secretsmanager.${AWS::Region}.amazonaws.com
+                  StringLike:
+                    kms:EncryptionContext:SecretARN: !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:pavo-*-agent-install-*
+
+  PavoPermissionBoundary:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: pavo-permission-boundary-shared
+      Description: "Permission boundary for Pavo workload IAM roles. Source: policy-statements.json."
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+            # === BEGIN AUTO-GENERATED BOUNDARY FROM pavo-bootstrap-aws/policy-statements.json ===
+            - {"Sid": "ReadOnlyDescribeList", "Effect": "Allow", "Action": ["rds:Describe*", "rds:List*", "elasticache:Describe*", "elasticache:List*", "elasticfilesystem:Describe*", "elasticfilesystem:List*", "secretsmanager:ListSecrets", "ec2:DescribeVpcs", "ec2:DescribeVpcAttribute", "ec2:DescribeSubnets", "ec2:DescribeSecurityGroups", "ec2:DescribeAvailabilityZones", "ec2:DescribeVpcEndpoints", "ec2:DescribeVpcEndpointServices", "ec2:DescribeRouteTables", "ec2:DescribeNetworkInterfaces", "ec2:DescribePrefixLists"], "Resource": ["*"]}
+            - {"Sid": "S3", "Effect": "Allow", "Action": ["s3:*"], "Resource": ["arn:aws:s3:::pavo-*", "arn:aws:s3:::pavo-*/*"]}
+            - {"Sid": "DenyTerraformStateBucket", "Effect": "Deny", "Action": ["s3:*"], "Resource": ["arn:aws:s3:::pavo-tf-state-*", "arn:aws:s3:::pavo-tf-state-*/*"]}
+            - {"Sid": "SNS", "Effect": "Allow", "Action": ["sns:*"], "Resource": ["arn:aws:sns:*:*:pavo-*"]}
+            - {"Sid": "SQS", "Effect": "Allow", "Action": ["sqs:*"], "Resource": ["arn:aws:sqs:*:*:pavo-*"]}
+            - {"Sid": "SESCreateIdentityWithRequestTag", "Effect": "Allow", "Action": ["ses:CreateEmailIdentity"], "Resource": ["arn:aws:ses:*:*:identity/*"], "Condition": {"StringEquals": {"aws:RequestTag/managed_by": "pavo"}}}
+            - {"Sid": "SESSendFromNoreply", "Effect": "Allow", "Action": ["ses:SendEmail"], "Resource": ["arn:aws:ses:*:*:identity/*"], "Condition": {"StringLike": {"ses:FromAddress": "noreply@*"}}}
+            - {"Sid": "SESMutatingTaggedPavoIdentities", "Effect": "Allow", "Action": ["ses:DeleteEmailIdentity", "ses:GetEmailIdentity", "ses:ListTagsForResource", "ses:PutEmailIdentityDkimSigningAttributes"], "Resource": ["arn:aws:ses:*:*:identity/*"], "Condition": {"StringEquals": {"aws:ResourceTag/managed_by": "pavo"}}}
+            - {"Sid": "SESTagWithoutRewritingOwnership", "Effect": "Allow", "Action": ["ses:TagResource"], "Resource": ["arn:aws:ses:*:*:identity/*"], "Condition": {"StringEquals": {"aws:ResourceTag/managed_by": "pavo"}, "StringEqualsIfExists": {"aws:RequestTag/managed_by": "pavo"}}}
+            - {"Sid": "SESUntagExceptOwnership", "Effect": "Allow", "Action": ["ses:UntagResource"], "Resource": ["arn:aws:ses:*:*:identity/*"], "Condition": {"StringEquals": {"aws:ResourceTag/managed_by": "pavo"}, "ForAllValues:StringNotEquals": {"aws:TagKeys": ["managed_by"]}}}
+            - {"Sid": "BedrockInvokeScopedToModels", "Effect": "Allow", "Action": ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"], "Resource": ["arn:aws:bedrock:*::foundation-model/anthropic.claude-sonnet-4-6", "arn:aws:bedrock:*:*:inference-profile/us.anthropic.claude-sonnet-4-6", "arn:aws:bedrock:*::foundation-model/anthropic.claude-opus-4-6-v1", "arn:aws:bedrock:*:*:inference-profile/us.anthropic.claude-opus-4-6-v1", "arn:aws:bedrock:*::foundation-model/anthropic.claude-opus-5", "arn:aws:bedrock:*:*:inference-profile/us.anthropic.claude-opus-5", "arn:aws:bedrock:*::foundation-model/anthropic.claude-opus-5-5", "arn:aws:bedrock:*:*:inference-profile/us.anthropic.claude-opus-5-5", "arn:aws:bedrock:*::foundation-model/amazon.titan-embed-text-v2:0"]}
+            - {"Fn::If": ["IsStandardPosture", {"Sid": "LambdaMicrovmsLifecycle", "Effect": "Allow", "Action": ["lambda:RunMicrovm", "lambda:GetMicrovm", "lambda:ListMicrovms", "lambda:SuspendMicrovm", "lambda:ResumeMicrovm", "lambda:TerminateMicrovm", "lambda:CreateMicrovmAuthToken", "lambda:GetMicrovmImage", "lambda:ListMicrovmImages", "lambda:ListMicrovmImageVersions"], "Resource": ["arn:aws:lambda:*:*:microvm*", "arn:aws:lambda:*:*:microvm-image*"]}, {"Ref": "AWS::NoValue"}]}
+            - {"Fn::If": ["IsStandardPosture", {"Sid": "LambdaMicrovmsPassConnector", "Effect": "Allow", "Action": ["lambda:PassNetworkConnector"], "Resource": ["*"]}, {"Ref": "AWS::NoValue"}]}
+            - {"Sid": "ConnectorAssumeCustomerRoles", "Effect": "Allow", "Action": ["sts:AssumeRole"], "Resource": ["arn:aws:iam::*:role/*"], "Condition": {"StringLike": {"sts:ExternalId": "pavo-*"}}}
+            - {"Sid": "DenyCreateRoleWithoutBoundary", "Effect": "Deny", "Action": ["iam:CreateRole"], "Resource": ["arn:aws:iam::*:role/pavo-*", "arn:aws:iam::*:role/keda-*"], "Condition": {"Null": {"iam:PermissionsBoundary": "true"}}}
+            - {"Sid": "DenyDeleteRolePermissionsBoundary", "Effect": "Deny", "Action": ["iam:DeleteRolePermissionsBoundary"], "Resource": ["*"]}
+            - {"Sid": "SSMRead", "Effect": "Allow", "Action": ["ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath"], "Resource": ["arn:aws:ssm:*:*:parameter/pavo/*"]}
+            - {"Sid": "SecretsManagerScopedRead", "Effect": "Allow", "Action": ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"], "Resource": ["arn:aws:secretsmanager:*:*:secret:rds!*"], "Condition": {"StringLike": {"aws:ResourceTag/aws:rds:primaryDBInstanceArn": "arn:aws:rds:*:*:db:pavo-*"}}}
+            - {"Sid": "KMSUseOnCustomerKey", "Effect": "Allow", "Action": ["kms:DescribeKey", "kms:Decrypt", "kms:Encrypt", "kms:ReEncrypt*", "kms:GenerateDataKey", "kms:GenerateDataKeyWithoutPlaintext"], "Resource": ["*"], "Condition": {"StringLike": {"kms:ViaService": ["rds.*.amazonaws.com", "secretsmanager.*.amazonaws.com", "elasticache.*.amazonaws.com", "elasticfilesystem.*.amazonaws.com", "s3.*.amazonaws.com", "sns.*.amazonaws.com", "sqs.*.amazonaws.com"]}}}
+            # === END AUTO-GENERATED ===
+
+  PermissionBoundaryArnParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /pavo/shared/permission_boundary_arn
+      Type: String
+      Value: !Ref PavoPermissionBoundary
+
+  ConnectorAssumableRoleArnsParameter:
+    Type: AWS::SSM::Parameter
+    Condition: HasConnectorRoles
+    Properties:
+      Name: !Sub /pavo/cells/${CellName}/connector_assumable_role_arns
+      Type: String
+      Value: !Ref ConnectorAssumableRoleArns
+
+  StrictEgressExtraDestinationsParameter:
+    Type: AWS::SSM::Parameter
+    Condition: HasStrictEgressExtras
+    Properties:
+      Name: !Sub /pavo/cells/${CellName}/strict_egress_extra_destinations
+      Type: String
+      Value: !Ref StrictEgressExtraDestinations
+
+  InstanceTerraformRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: omnistrate-pavo-byok-instance
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument: !Sub
+        - |
+          {
+            "Version": "2012-10-17",
+            "Statement": [{
+              "Effect": "Allow",
+              "Principal": {"Federated": "${ProviderArn}"},
+              "Action": "sts:AssumeRoleWithWebIdentity",
+              "Condition": {"StringEquals": {"${IssuerHost}:sub": "${Subject}", "${IssuerHost}:aud": "${Audience}"}}
+            }]
+          }
+        - ProviderArn: !If [CreateOIDCProvider, !GetAtt OIDCProvider.Arn, !Ref ExistingOIDCProviderArn]
+          IssuerHost: !Select [1, !Split ["https://", !Ref OIDCIssuerURL]]
+      ManagedPolicyArns:
+        - !Ref InstanceRunnerPolicy1
+        - !Ref InstanceRunnerPolicy2
+        - !Ref InstanceGuardPolicy
+
+  InstanceRunnerPolicy1:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub omnistrate-pavo-byok-instance-1
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+            # === BEGIN AUTO-GENERATED RUNNER POLICY FROM pavo-bootstrap-aws/policy-statements.json ===
+            - {"Effect": "Allow", "Action": ["rds:Describe*", "rds:List*", "elasticache:Describe*", "elasticache:List*", "elasticfilesystem:Describe*", "elasticfilesystem:List*", "secretsmanager:ListSecrets", "ec2:DescribeVpcs", "ec2:DescribeVpcAttribute", "ec2:DescribeSubnets", "ec2:DescribeSecurityGroups", "ec2:DescribeAvailabilityZones", "ec2:DescribeVpcEndpoints", "ec2:DescribeVpcEndpointServices", "ec2:DescribeRouteTables", "ec2:DescribeNetworkInterfaces", "ec2:DescribePrefixLists"], "Resource": ["*"]}
+            - {"Effect": "Allow", "Action": ["rds:*"], "Resource": ["arn:aws:rds:*:*:db:pavo-*", "arn:aws:rds:*:*:subgrp:pavo-*", "arn:aws:rds:*:*:snapshot:pavo-*"]}
+            - {"Effect": "Allow", "Action": ["elasticache:*"], "Resource": ["arn:aws:elasticache:*:*:replicationgroup:pavo-*", "arn:aws:elasticache:*:*:subnetgroup:pavo-*", "arn:aws:elasticache:*:*:parametergroup:default.redis7"]}
+            - {"Effect": "Allow", "Action": ["s3:*"], "Resource": ["arn:aws:s3:::pavo-*", "arn:aws:s3:::pavo-*/*"]}
+            - {"Effect": "Deny", "Action": ["s3:*"], "Resource": ["arn:aws:s3:::pavo-tf-state-*", "arn:aws:s3:::pavo-tf-state-*/*"]}
+            - {"Effect": "Allow", "Action": ["sns:*"], "Resource": ["arn:aws:sns:*:*:pavo-*"]}
+            - {"Effect": "Allow", "Action": ["sqs:*"], "Resource": ["arn:aws:sqs:*:*:pavo-*"]}
+            - {"Effect": "Allow", "Action": ["ses:CreateEmailIdentity"], "Resource": ["arn:aws:ses:*:*:identity/*"], "Condition": {"StringEquals": {"aws:RequestTag/managed_by": "pavo"}}}
+            - {"Effect": "Allow", "Action": ["ses:DeleteEmailIdentity", "ses:GetEmailIdentity", "ses:ListTagsForResource", "ses:PutEmailIdentityDkimSigningAttributes"], "Resource": ["arn:aws:ses:*:*:identity/*"], "Condition": {"StringEquals": {"aws:ResourceTag/managed_by": "pavo"}}}
+            - {"Effect": "Allow", "Action": ["ses:TagResource"], "Resource": ["arn:aws:ses:*:*:identity/*"], "Condition": {"StringEquals": {"aws:ResourceTag/managed_by": "pavo"}, "StringEqualsIfExists": {"aws:RequestTag/managed_by": "pavo"}}}
+            - {"Effect": "Allow", "Action": ["ses:UntagResource"], "Resource": ["arn:aws:ses:*:*:identity/*"], "Condition": {"StringEquals": {"aws:ResourceTag/managed_by": "pavo"}, "ForAllValues:StringNotEquals": {"aws:TagKeys": ["managed_by"]}}}
+            - {"Effect": "Allow", "Action": ["elasticfilesystem:CreateFileSystem"], "Resource": ["*"], "Condition": {"StringEquals": {"aws:RequestTag/managed_by": "pavo"}}}
+            - {"Effect": "Allow", "Action": ["elasticfilesystem:*"], "Resource": ["*"], "Condition": {"StringEquals": {"aws:ResourceTag/managed_by": "pavo"}}}
+            - {"Effect": "Allow", "Action": ["acm:RequestCertificate"], "Resource": ["*"], "Condition": {"StringEquals": {"aws:RequestTag/managed_by": "pavo"}}}
+            - {"Effect": "Allow", "Action": ["acm:DescribeCertificate", "acm:GetCertificate", "acm:ListTagsForCertificate", "acm:AddTagsToCertificate", "acm:RemoveTagsFromCertificate", "acm:DeleteCertificate"], "Resource": ["arn:aws:acm:*:*:certificate/*"], "Condition": {"StringEquals": {"aws:ResourceTag/managed_by": "pavo"}}}
+            - {"Effect": "Allow", "Action": ["eks:DescribeCluster", "eks:AccessKubernetesApi"], "Resource": [{"Fn::Sub": "arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:cluster/${CellName}"}]}
+            - {"Effect": "Allow", "Action": ["iam:GetRole", "iam:ListRoles", "iam:GetRolePolicy", "iam:ListAttachedRolePolicies", "iam:ListRolePolicies", "iam:ListInstanceProfilesForRole", "iam:ListRoleTags"], "Resource": ["arn:aws:iam::*:role/pavo-*", "arn:aws:iam::*:role/keda-*"]}
+            - {"Effect": "Allow", "Action": ["iam:DeleteRole", "iam:PassRole", "iam:PutRolePolicy", "iam:DeleteRolePolicy", "iam:TagRole", "iam:UntagRole", "iam:UpdateAssumeRolePolicy"], "Resource": ["arn:aws:iam::*:role/pavo-*", "arn:aws:iam::*:role/keda-*"], "Condition": {"StringEquals": {"aws:ResourceTag/managed_by": "pavo"}, "StringLike": {"aws:ResourceTag/instance": "instance-*"}}}
+            - {"Effect": "Allow", "Action": ["iam:TagRole"], "Resource": ["arn:aws:iam::*:role/pavo-*", "arn:aws:iam::*:role/keda-*"], "Condition": {"StringEquals": {"aws:RequestTag/managed_by": "pavo"}, "StringLike": {"aws:RequestTag/instance": "instance-*"}, "Null": {"aws:ResourceTag/managed_by": "true", "aws:ResourceTag/instance": "true"}}}
+            - {"Effect": "Allow", "Action": ["iam:CreateRole", "iam:PutRolePermissionsBoundary"], "Resource": ["arn:aws:iam::*:role/pavo-*", "arn:aws:iam::*:role/keda-*"], "Condition": {"ArnLike": {"iam:PermissionsBoundary": "arn:aws:iam::*:policy/pavo-permission-boundary-*"}}}
+            - {"Effect": "Deny", "Action": ["iam:CreateRole"], "Resource": ["arn:aws:iam::*:role/pavo-*", "arn:aws:iam::*:role/keda-*"], "Condition": {"Null": {"iam:PermissionsBoundary": "true"}}}
+            - {"Effect": "Deny", "Action": ["iam:DeleteRolePermissionsBoundary"], "Resource": ["*"]}
+            - {"Effect": "Allow", "Action": ["iam:CreateServiceLinkedRole"], "Resource": ["arn:aws:iam::*:role/aws-service-role/rds.amazonaws.com/AWSServiceRoleForRDS", "arn:aws:iam::*:role/aws-service-role/elasticache.amazonaws.com/AWSServiceRoleForElastiCache*", "arn:aws:iam::*:role/aws-service-role/elasticfilesystem.amazonaws.com/*"], "Condition": {"StringLike": {"iam:AWSServiceName": ["rds.amazonaws.com", "elasticache.amazonaws.com", "elasticfilesystem.amazonaws.com"]}}}
+            - {"Effect": "Allow", "Action": ["iam:PutRolePolicy"], "Resource": ["arn:aws:iam::*:role/aws-service-role/rds.amazonaws.com/AWSServiceRoleForRDS", "arn:aws:iam::*:role/aws-service-role/elasticache.amazonaws.com/AWSServiceRoleForElastiCache*", "arn:aws:iam::*:role/aws-service-role/elasticfilesystem.amazonaws.com/*"]}
+            # === END AUTO-GENERATED ===
+
+  InstanceRunnerPolicy2:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub omnistrate-pavo-byok-instance-2
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+            # === BEGIN AUTO-GENERATED RUNNER POLICY PART 2 FROM pavo-bootstrap-aws/policy-statements.json ===
+            - {"Effect": "Allow", "Action": ["ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath"], "Resource": ["arn:aws:ssm:*:*:parameter/pavo/*"]}
+            - {"Effect": "Allow", "Action": ["secretsmanager:CreateSecret"], "Resource": ["*"], "Condition": {"StringLike": {"secretsmanager:Name": "rds!*"}}}
+            - {"Effect": "Allow", "Action": ["secretsmanager:TagResource", "secretsmanager:UntagResource"], "Resource": ["arn:aws:secretsmanager:*:*:secret:rds!*"]}
+            - {"Effect": "Allow", "Action": ["ec2:CreateSecurityGroup"], "Resource": ["*"], "Condition": {"StringEquals": {"aws:RequestTag/managed_by": "pavo"}, "StringLike": {"aws:RequestTag/instance": "instance-*"}}}
+            - {"Effect": "Allow", "Action": ["ec2:CreateSecurityGroup"], "Resource": ["arn:aws:ec2:*:*:vpc/*"]}
+            - {"Effect": "Allow", "Action": ["ec2:CreateVpcEndpoint"], "Resource": ["arn:aws:ec2:*:*:vpc-endpoint/*"], "Condition": {"StringEquals": {"aws:RequestTag/managed_by": "pavo"}, "StringLike": {"aws:RequestTag/instance": "instance-*"}}}
+            - {"Effect": "Allow", "Action": ["ec2:CreateVpcEndpoint", "ec2:ModifyVpcEndpoint", "ec2:DeleteVpcEndpoints"], "Resource": ["arn:aws:ec2:*:*:vpc/*", "arn:aws:ec2:*:*:subnet/*", "arn:aws:ec2:*:*:route-table/*"]}
+            - {"Effect": "Allow", "Action": ["ec2:ModifyVpcEndpoint", "ec2:DeleteVpcEndpoints"], "Resource": ["arn:aws:ec2:*:*:vpc-endpoint/*"], "Condition": {"StringEquals": {"aws:ResourceTag/managed_by": "pavo"}, "StringLike": {"aws:ResourceTag/instance": "instance-*"}}}
+            - {"Effect": "Allow", "Action": ["ec2:CreateNetworkInterface", "ec2:DeleteNetworkInterface", "ec2:ModifyNetworkInterfaceAttribute"], "Resource": ["arn:aws:ec2:*:*:network-interface/*", "arn:aws:ec2:*:*:subnet/*"], "Condition": {"StringEquals": {"aws:CalledViaLast": "elasticfilesystem.amazonaws.com"}}}
+            - {"Effect": "Deny", "Action": ["ec2:CreateNetworkInterface", "ec2:DeleteNetworkInterface", "ec2:ModifyNetworkInterfaceAttribute"], "Resource": ["*"], "Condition": {"StringNotEquals": {"aws:CalledViaLast": "elasticfilesystem.amazonaws.com"}}}
+            - {"Effect": "Allow", "Action": ["ec2:CreateNetworkInterface", "ec2:ModifyNetworkInterfaceAttribute", "ec2:CreateVpcEndpoint", "ec2:ModifyVpcEndpoint"], "Resource": ["arn:aws:ec2:*:*:security-group/*"], "Condition": {"StringEquals": {"aws:ResourceTag/managed_by": "pavo"}, "StringLike": {"aws:ResourceTag/instance": "instance-*"}}}
+            - {"Effect": "Allow", "Action": ["ec2:DeleteSecurityGroup", "ec2:AuthorizeSecurityGroupIngress", "ec2:RevokeSecurityGroupIngress", "ec2:AuthorizeSecurityGroupEgress", "ec2:RevokeSecurityGroupEgress"], "Resource": ["*"], "Condition": {"StringEquals": {"aws:ResourceTag/managed_by": "pavo"}, "StringLike": {"aws:ResourceTag/instance": "instance-*"}}}
+            - {"Effect": "Allow", "Action": ["ec2:CreateTags"], "Resource": ["arn:aws:ec2:*:*:security-group/*", "arn:aws:ec2:*:*:vpc-endpoint/*"], "Condition": {"StringEquals": {"ec2:CreateAction": ["CreateSecurityGroup", "CreateVpcEndpoint"], "aws:RequestTag/managed_by": "pavo"}, "StringLike": {"aws:RequestTag/instance": "instance-*"}}}
+            - {"Effect": "Allow", "Action": ["ec2:CreateTags"], "Resource": ["arn:aws:ec2:*:*:security-group/*", "arn:aws:ec2:*:*:vpc-endpoint/*"], "Condition": {"StringEquals": {"aws:ResourceTag/managed_by": "pavo"}, "StringLike": {"aws:ResourceTag/instance": "instance-*"}, "StringEqualsIfExists": {"aws:RequestTag/managed_by": "pavo", "aws:RequestTag/environment": "prod"}, "StringLikeIfExists": {"aws:RequestTag/instance": "instance-*"}}}
+            - {"Effect": "Allow", "Action": ["ec2:DeleteTags"], "Resource": ["arn:aws:ec2:*:*:security-group/*", "arn:aws:ec2:*:*:vpc-endpoint/*"], "Condition": {"StringEquals": {"aws:ResourceTag/managed_by": "pavo"}, "StringLike": {"aws:ResourceTag/instance": "instance-*"}, "ForAllValues:StringNotEquals": {"aws:TagKeys": ["managed_by", "instance", "customer", "environment"]}, "Null": {"aws:TagKeys": "false"}}}
+            - {"Effect": "Allow", "Action": ["kms:DescribeKey"], "Resource": ["arn:aws:kms:*:*:key/*"], "Condition": {"ForAnyValue:StringLike": {"kms:ResourceAliases": "alias/pavo-*"}}}
+            - {"Effect": "Allow", "Action": ["kms:DescribeKey"], "Resource": ["arn:aws:kms:*:*:alias/pavo-*"]}
+            - {"Effect": "Allow", "Action": ["kms:CreateGrant", "kms:ListGrants", "kms:RevokeGrant"], "Resource": ["arn:aws:kms:*:*:key/*"], "Condition": {"Bool": {"kms:GrantIsForAWSResource": "true"}, "ForAnyValue:StringLike": {"kms:ResourceAliases": "alias/pavo-*"}}}
+            - {"Effect": "Allow", "Action": ["kms:DescribeKey"], "Resource": ["arn:aws:kms:*:*:key/*"], "Condition": {"ForAnyValue:StringLike": {"kms:ResourceAliases": "alias/aws/secretsmanager"}, "StringLike": {"kms:ViaService": "rds.*.amazonaws.com"}}}
+            - {"Effect": "Allow", "Action": ["kms:GenerateDataKeyWithoutPlaintext"], "Resource": ["arn:aws:kms:*:*:key/*"], "Condition": {"ForAnyValue:StringLike": {"kms:ResourceAliases": "alias/pavo-*"}, "StringLike": {"kms:ViaService": "elasticfilesystem.*.amazonaws.com"}}}
+            - {"Effect": "Allow", "Action": ["kms:GenerateDataKey", "kms:Decrypt"], "Resource": ["arn:aws:kms:*:*:key/*"], "Condition": {"ForAnyValue:StringLike": {"kms:ResourceAliases": "alias/pavo-*"}, "StringLike": {"kms:ViaService": "secretsmanager.*.amazonaws.com", "kms:EncryptionContext:SecretARN": "arn:aws:secretsmanager:*:*:secret:rds!*"}}}
+            # === END AUTO-GENERATED ===
+
+  InstanceGuardPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub omnistrate-pavo-byok-instance-guard
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyCellRoles
+            Effect: Deny
+            NotAction: ["iam:Get*", "iam:List*"]
+            Resource:
+              - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/pavo-cell/*
+              - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/pavo-cell/*
+              - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:instance-profile/pavo-cell/*
+          - Sid: DenyUnboundedRoleWrites
+            Effect: Deny
+            Action: [iam:AttachRolePolicy, iam:DetachRolePolicy, iam:PutRolePolicy, iam:DeleteRolePolicy,
+              iam:PutRolePermissionsBoundary, iam:DeleteRolePermissionsBoundary, iam:UpdateAssumeRolePolicy,
+              iam:UpdateRole, iam:DeleteRole]
+            Resource:
+              - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/pavo-*
+              - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/keda-*
+            Condition:
+              ArnNotLike:
+                iam:PermissionsBoundary: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/pavo-permission-boundary-*
+
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: HasS3Gateway
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      VpcEndpointType: Gateway
+      RouteTableIds: !Ref S3GatewayRouteTableIds
+      Tags:
+        - {Key: managed-by, Value: omnistrate}
+        - {Key: purpose, Value: byoc-private-s3}
+
+  SnowflakeSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: HasSnowflake
+    Properties:
+      GroupName: !Sub pavo-snowflake-vpce-${CellName}
+      GroupDescription: HTTPS from the cell VPC to the Snowflake PrivateLink endpoint
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: !Select [0, !Ref VpcCidrs]
+          Description: Return traffic within the cell VPC
+      Tags:
+        - {Key: Name, Value: !Sub "pavo-snowflake-vpce-${CellName}"}
+        - {Key: managed_by, Value: pavo}
+
+  Fn::ForEach::SnowflakeIngress:
+    - Cidr
+    - !Ref VpcCidrs
+    - SnowflakeIngress&{Cidr}:
+        Type: AWS::EC2::SecurityGroupIngress
+        Condition: HasSnowflake
+        Properties:
+          GroupId: !Ref SnowflakeSecurityGroup
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref Cidr
+          Description: HTTPS (Snowflake account URLs) from the cell VPC
+
+  SnowflakeEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: HasSnowflake
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Ref SnowflakeVpceServiceName
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SnowflakeSubnetIds
+      SecurityGroupIds: [!Ref SnowflakeSecurityGroup]
+      PrivateDnsEnabled: false
+      Tags:
+        - {Key: Name, Value: !Sub "pavo-vpce-snowflake-${CellName}"}
+        - {Key: managed_by, Value: pavo}
+        - {Key: purpose, Value: connector-snowflake}
+
+  SnowflakeHostedZone:
+    Type: AWS::Route53::HostedZone
+    Condition: SnowflakeDns
+    Properties:
+      Name: privatelink.snowflakecomputing.com
+      HostedZoneConfig:
+        Comment: !Sub Snowflake PrivateLink hostnames for Pavo cell ${CellName}; resolves only inside the cell VPC
+      VPCs:
+        - VPCId: !Ref VpcId
+          VPCRegion: !Ref AWS::Region
+      HostedZoneTags:
+        - {Key: Name, Value: !Sub "pavo-snowflake-privatelink-${CellName}"}
+        - {Key: managed_by, Value: pavo}
+
+  Fn::ForEach::SnowflakeRecords:
+    - Host
+    - !Ref SnowflakeHostnames
+    - SnowflakeRecord&{Host}:
+        Type: AWS::Route53::RecordSet
+        Condition: SnowflakeDns
+        Properties:
+          HostedZoneId: !Ref SnowflakeHostedZone
+          Name: !Ref Host
+          Type: CNAME
+          TTL: "300"
+          ResourceRecords:
+            - !Select [1, !Split [":", !Select [0, !GetAtt SnowflakeEndpoint.DnsEntries]]]
+
+Outputs:
+  CellTerraformRoleArn:
+    Value: !GetAtt CellTerraformRole.Arn
+  OIDCProviderArn:
+    Value: !If [CreateOIDCProvider, !GetAtt OIDCProvider.Arn, !Ref ExistingOIDCProviderArn]
+  BoundaryPolicyArn:
+    Value: !Ref CellRoleBoundary
+  InstanceTerraformRoleArn:
+    Value: !GetAtt InstanceTerraformRole.Arn
+  PermissionBoundaryArn:
+    Value: !Ref PavoPermissionBoundary
+  SnowflakeVpceDnsName:
+    Condition: HasSnowflake
+    Description: Point the Snowflake hostnames here when SnowflakeManageDns is false.
+    Value: !Select [1, !Split [":", !Select [0, !GetAtt SnowflakeEndpoint.DnsEntries]]]

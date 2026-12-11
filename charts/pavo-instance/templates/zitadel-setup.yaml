@@ -1,0 +1,163 @@
+{{- if include "pavo.on" .Values.zitadel.enabled }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: zitadel-setup
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: zitadel-setup
+rules:
+  # create can't be name-scoped (no name in the request); get is.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["zitadel-provisioner-credential"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: zitadel-setup
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: zitadel-setup
+subjects:
+  - kind: ServiceAccount
+    name: zitadel-setup
+    namespace: {{ .Release.Namespace }}
+---
+# A hook, before Provision: Job specs are immutable, and init/setup and the key
+# persist are idempotent, so it re-runs each install/upgrade. Post-install: its
+# Secrets and RBAC are chart objects. Pre-upgrade: the new image's setup finishes
+# before its runtime rolls out. On install Zitadel pods wait for its key
+# (zitadel.yaml wait-setup).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pavo-zitadel-setup
+  annotations:
+    helm.sh/hook: post-install,pre-upgrade
+    helm.sh/hook-weight: "10"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 600
+  template:
+    spec:
+      enableServiceLinks: false # avoid ZITADEL_PORT Service-link collision
+      nodeSelector:
+        node.kubernetes.io/instance-type: {{ required "workloadInstanceType" .Values.workloadInstanceType | quote }}
+      serviceAccountName: zitadel-setup
+      restartPolicy: Never
+      initContainers:
+        # Creates the zitadel DB + least-priv role (ADMIN = RDS master).
+        - name: zitadel-init
+          image: {{ required "images.zitadel" .Values.images.zitadel }}
+          command: ["/app/zitadel", "init"]
+          envFrom:
+            - secretRef:
+                name: zitadel-db-credentials
+          env:
+            - name: ZITADEL_DATABASE_POSTGRES_ADMIN_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: pavo-rds-db-credentials
+                  key: username
+            - name: ZITADEL_DATABASE_POSTGRES_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: pavo-rds-db-credentials
+                  key: password
+            - name: ZITADEL_DATABASE_POSTGRES_ADMIN_SSL_MODE
+              value: "require"
+            - name: ZITADEL_DATABASE_POSTGRES_USER_SSL_MODE
+              value: "require"
+        # FirstInstance: a throwaway pavo-system org homing the IAM_OWNER
+        # provisioner machine user; its JSON key lands on the emptyDir.
+        - name: zitadel-setup
+          image: {{ .Values.images.zitadel }}
+          command: ["/app/zitadel", "setup", "--masterkeyFromEnv", "--init-projections=true"]
+          envFrom:
+            - secretRef:
+                name: zitadel-db-credentials
+          env:
+            # Machine ID: Zitadel only auto-detects RFC 1918 addresses; falls back to POD_IP.
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: ZITADEL_MASTERKEY
+              valueFrom:
+                secretKeyRef:
+                  name: zitadel-masterkey
+                  key: masterkey
+            - name: ZITADEL_DATABASE_POSTGRES_USER_SSL_MODE
+              value: "require"
+            - name: ZITADEL_EXTERNALDOMAIN
+              value: {{ required "zitadel.authHost" .Values.zitadel.authHost | quote }}
+            - name: ZITADEL_EXTERNALPORT
+              value: "443"
+            - name: ZITADEL_EXTERNALSECURE
+              value: "true"
+            - name: ZITADEL_TLS_ENABLED
+              value: "false"
+            - name: ZITADEL_FIRSTINSTANCE_ORG_NAME
+              value: "pavo-system"
+            - name: ZITADEL_FIRSTINSTANCE_ORG_MACHINE_MACHINE_USERNAME
+              value: "terraform-provisioner"
+            - name: ZITADEL_FIRSTINSTANCE_ORG_MACHINE_MACHINE_NAME
+              value: "Terraform Provisioner"
+            - name: ZITADEL_FIRSTINSTANCE_ORG_MACHINE_MACHINEKEY_TYPE
+              value: "1" # JSON key
+            - name: ZITADEL_FIRSTINSTANCE_MACHINEKEYPATH
+              value: "/keys/sa.json"
+          volumeMounts:
+            - name: keys
+              mountPath: /keys
+      containers:
+        # The key exists only on this pod's emptyDir and FirstInstance never
+        # re-emits it, so a failed write retries in-process instead of failing
+        # the pod (a fresh pod would find no key and wedge the instance).
+        - name: persist-key
+          image: {{ required "images.alpine_k8s" .Values.images.alpine_k8s }}
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              if kubectl -n "$NS" get secret "$SECRET" >/dev/null 2>&1; then
+                echo "provisioner credential already exists — skip"; exit 0
+              fi
+              if [ ! -s /keys/sa.json ]; then
+                echo "FATAL: provisioner credential missing but Zitadel is initialized — the machine key is emitted only on FirstInstance. Reset the zitadel DB + masterkey together and rerun." >&2
+                exit 1
+              fi
+              for attempt in 1 2 3 4 5; do
+                if kubectl -n "$NS" create secret generic "$SECRET" --from-file=sa.json=/keys/sa.json; then
+                  echo "created $SECRET"; exit 0
+                fi
+                # A partial/racing create may already have landed the secret.
+                if kubectl -n "$NS" get secret "$SECRET" >/dev/null 2>&1; then
+                  echo "provisioner credential now exists — done"; exit 0
+                fi
+                echo "persist attempt $attempt failed — retrying in 5s" >&2
+                sleep 5
+              done
+              echo "FATAL: could not persist the provisioner credential after retries; the machine key is emitted only on FirstInstance. Reset the zitadel DB + masterkey together and rerun." >&2
+              exit 1
+          env:
+            - name: NS
+              value: {{ .Release.Namespace }}
+            - name: SECRET
+              value: zitadel-provisioner-credential
+          volumeMounts:
+            - name: keys
+              mountPath: /keys
+      volumes:
+        - name: keys
+          emptyDir: {}
+{{- end }}

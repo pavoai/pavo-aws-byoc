@@ -1,0 +1,28 @@
+{{- /* Codec sidecar + key Secret: needs the key AND a pinned codec image. */ -}}
+{{- define "pavo.temporal.codecOn" -}}
+{{- if and (include "pavo.on" .Values.temporal.enabled) (trim (toString (.Values.temporal.payloadCodecKey | default ""))) (trim (toString (.Values.images.temporal_codec | default ""))) -}}true{{- end -}}
+{{- end -}}
+{{- /* Renders nothing; fails fast on inputs the subchart would take silently. */ -}}
+{{- $t := .Values.temporal -}}
+{{- if not (kindIs "bool" $t.enabled) -}}
+{{- fail "temporal.enabled must be an unquoted true/false: Helm keeps the temporal subchart enabled for any string, even \"false\"" -}}
+{{- end -}}
+{{- if include "pavo.on" $t.enabled -}}
+{{- $p := $t.server.config.persistence -}}
+{{- if kindIs "string" $p.numHistoryShards -}}
+{{- fail "temporal.server.config.persistence.numHistoryShards must be a number: the server rejects a quoted value" -}}
+{{- end -}}
+{{- /* Pavo templates read these from the default store / frontend client only. */ -}}
+{{- if ne (required "temporal.server.config.persistence.datastores.default.sql.connectAddr" $p.datastores.default.sql.connectAddr) $p.datastores.visibility.sql.connectAddr -}}
+{{- fail "temporal: default and visibility connectAddr must match (one RDS)" -}}
+{{- end -}}
+{{- if ne (required "temporal.server.config.tls.frontend.client.serverName" $t.server.config.tls.frontend.client.serverName) $t.server.config.tls.systemWorker.client.serverName -}}
+{{- fail "temporal: frontend.client and systemWorker.client serverName must match (temporal_host)" -}}
+{{- end -}}
+{{- $_ := required "temporal.server.image.repository" $t.server.image.repository -}}
+{{- $_ := required "temporal.server.image.tag" $t.server.image.tag -}}
+{{- $it := required "workloadInstanceType" .Values.workloadInstanceType -}}
+{{- if or (ne (index $t.server.nodeSelector "node.kubernetes.io/instance-type") $it) (ne (index $t.admintools.nodeSelector "node.kubernetes.io/instance-type") $it) -}}
+{{- fail "temporal: server and admintools nodeSelector instance-type must equal workloadInstanceType" -}}
+{{- end -}}
+{{- end -}}

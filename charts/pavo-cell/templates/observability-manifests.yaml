@@ -1,0 +1,9 @@
+{{- if include "pavo.on" .Values.observability.enabled }}
+{{- /* Served verbatim: the dashboards' JSON carries Grafana {{ }} legends. */}}
+{{- range $path, $_ := .Files.Glob "files/dashboards/*.yaml" }}
+---
+{{ $.Files.Get $path }}
+{{- end }}
+---
+{{ .Files.Get "files/role.yaml" }}
+{{- end }}

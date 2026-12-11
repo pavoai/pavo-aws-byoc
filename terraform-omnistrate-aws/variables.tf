@@ -22,6 +22,18 @@ variable "vpc_id" {
   type        = string
 }
 
+variable "private_subnet_ids" {
+  description = "Comma-separated subnet IDs for RDS, ElastiCache, EFS and VPC endpoints. Empty = the VPC's subnets tagged kubernetes.io/role/internal-elb=1."
+  type        = string
+  default     = ""
+}
+
+variable "pod_subnet_ids" {
+  description = "Comma-separated pod subnet IDs (BYOK). With private_subnet_ids set, strict egress allows these and the private subnets instead of the whole VPC."
+  type        = string
+  default     = ""
+}
+
 variable "eks_cluster_name" {
   description = "EKS cluster name for kubernetes provider auth (from $sys.deploymentCell.kubernetesClusterID)"
   type        = string
@@ -48,6 +60,18 @@ variable "customer_name" {
   validation {
     condition     = length(trimspace(var.customer_name)) > 0 && can(regex("^[a-z][a-z0-9-]*$", var.customer_name))
     error_message = "customer_name must be a non-empty lowercase string starting with a letter."
+  }
+}
+
+variable "resource_tags" {
+  description = "Customer tags for every AWS resource: comma-separated key=value pairs. Pavo's standard keys win on collision."
+  type        = string
+  default     = ""
+  validation {
+    condition = alltrue([for kv in split(",", var.resource_tags) : trimspace(kv) == "" || (
+      can(regex("^[A-Za-z0-9 +._:/@-]{1,128}=[A-Za-z0-9 +._:/=@-]{0,256}$", trimspace(kv))) && !startswith(lower(trimspace(kv)), "aws:")
+    )])
+    error_message = "resource_tags: comma-separated key=value pairs, AWS tag characters only, no aws: keys."
   }
 }
 
@@ -817,7 +841,11 @@ locals {
   # resource level unless deliberately overriding for a specific resource.
   # The per-resource Name tag is fine (and intentional) — Name is unique
   # per resource and doesn't collide with this set.
-  aws_default_tags = merge(local.tenant_customer_tags, local.pavo_standard_tags)
+  aws_default_tags = merge(local.tenant_customer_tags, local.resource_tags, local.pavo_standard_tags)
+
+  resource_tags = { for kv in split(",", var.resource_tags) :
+    trimspace(split("=", kv)[0]) => trimspace(join("=", slice(split("=", kv), 1, length(split("=", kv))))) if trimspace(kv) != ""
+  }
 }
 
 # Teardown controls — see README "Teardown contract" section.

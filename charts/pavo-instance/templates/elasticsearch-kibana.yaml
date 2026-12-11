@@ -1,0 +1,61 @@
+{{- if include "pavo.on" .Values.elasticsearch.enabled }}
+{{- $host := required "elasticsearch.kibanaHost" .Values.elasticsearch.kibanaHost }}
+apiVersion: kibana.k8s.elastic.co/v1
+kind: Kibana
+metadata:
+  name: pavo-kibana
+spec:
+  version: {{ required "elasticsearch.version" .Values.elasticsearch.version | quote }}
+  image: {{ required "images.kibana" .Values.images.kibana }}
+  count: 1
+  elasticsearchRef:
+    name: pavo-es
+  http:
+    # Plain HTTP in-cluster; nginx terminates TLS at the edge.
+    tls:
+      selfSignedCertificate:
+        disabled: true
+    service:
+      spec:
+        type: ClusterIP
+  config:
+    server.publicBaseUrl: https://{{ $host }}
+  podTemplate:
+    metadata:
+      labels:
+        pavo.ai/es-client: "true"   # admitted on :9200 by pavo-es-allow
+    spec:
+      containers:
+        - name: kibana
+          resources:
+            requests:
+              memory: 1Gi
+              cpu: 500m
+            limits:
+              memory: 1Gi
+              cpu: "1"
+---
+# Kibana's only public path; exposure follows the cell's pavo-nginx posture.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: kibana
+  annotations:
+    cert-manager.io/cluster-issuer: {{ required "ingressClusterIssuer" .Values.ingressClusterIssuer | quote }}
+spec:
+  ingressClassName: pavo-nginx
+  tls:
+    - hosts: [{{ $host | quote }}]
+      secretName: kibana-tls
+  rules:
+    - host: {{ $host | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: pavo-kibana-kb-http   # ECK: <kibana>-kb-http
+                port:
+                  number: 5601
+{{- end }}

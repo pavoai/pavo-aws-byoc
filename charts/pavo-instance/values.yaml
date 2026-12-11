@@ -1,0 +1,291 @@
+# Every value is set by the plan spec, mostly from $pavoInfra.out.<output>.
+# Releases install into the instance namespace (Omnistrate default = instance ID).
+
+awsRegion: ""            # aws_region
+customerName: ""         # customer_name
+baseDomain: ""           # base_domain
+ingressClusterIssuer: "" # ingress_cluster_issuer
+workloadInstanceType: "" # workload_instance_type (node.kubernetes.io/instance-type)
+
+# Digest-pinned mirrored images; keys = Terraform local.image keys ($pavoInfra.out.image_<key>).
+images:
+  postgres_16_alpine: ""
+  elasticsearch: ""
+  kibana: ""
+  es_exporter: ""
+  curl: ""
+  temporal_ui: ""
+  nginx: ""
+  temporal_codec: ""             # "" = no codec sidecar
+  zitadel: ""
+  alpine_k8s: ""
+  zitadel_provisioner: ""
+
+rds:
+  address: ""            # rds_endpoint
+  port: "5432"           # rds_port
+  masterSecretArn: ""    # db_secret_arn
+
+eso:
+  serviceAccountName: pavo-eso   # eso_service_account_name
+  roleArn: ""                    # eso_instance_role_arn
+
+redisAuth:
+  secretName: pavo-redis-auth    # redis_auth_secret_name
+  tokens: {}                     # redis_auth_token_<gateway|intern|onboarding>
+
+efs:
+  storageClassName: ""   # efs_storage_class_name
+  fileSystemId: ""       # efs_file_system_id
+  iamAuthEnforced: false
+
+# Plan inputs, passed straight through. Empty = object not created.
+gcsfuseEnabled: false    # sandbox_gcsfuse_enabled
+gcsfuseKeyJson: ""       # sandbox_gcsfuse_key_json
+ghcrDockerconfig: ""     # $secret.ghcr_dockerconfig, already base64
+
+strictEgress:
+  enabled: false         # network_posture == "strict" (strict_egress_enabled)
+  rulesJson: "[]"        # strict_egress_rules_json
+
+observabilityReadiness:
+  enabled: false         # grafana_mode == "self_hosted" (observability_readiness_enabled)
+
+# Self-hosted Elasticsearch (ECK) + Kibana + exporter + snapshot bootstrap.
+elasticsearch:
+  enabled: false              # es_self_hosted_enabled
+  version: ""                 # elasticsearch_version; must match the images below
+  storageClassName: ""        # es_storage_class_name
+  kmsKeyArn: ""               # plan param cell_kms_key_arn
+  snapshotRoleArn: ""         # es_snapshot_role_arn
+  snapshotBucket: ""          # es_snapshot_bucket_name
+  kibanaHost: ""              # kibana_host
+
+# Self-hosted Temporal. Pavo keys first; the rest are the temporal subchart's
+# own values, which it reads only from here (it cannot see top-level keys), so
+# the Pavo templates read shared inputs (images, RDS address, frontend host)
+# back from the subchart keys instead of duplicating them. Also reads top-level
+# ingressClusterIssuer and workloadInstanceType.
+temporal:
+  # Unquoted YAML boolean: the Chart.yaml subchart condition ignores strings.
+  enabled: false                 # temporal_self_hosted_enabled
+
+  rds:
+    masterSecretArn: ""          # temporal_rds_master_secret_arn
+    caPem: ""                    # temporal_rds_ca_pem
+  namespace: ""                  # temporal_namespace
+  webHost: ""                    # temporal_web_host
+  # Codec sidecar + its Secret render only when this AND images.temporal_codec are set.
+  payloadCodecKey: ""            # temporal_payload_codec_key (sensitive)
+
+  # --- temporal subchart (temporalio/helm-charts 1.6.0) ---
+  # Services temporal-frontend/-history/...; the frontend cert SANs pin this.
+  fullnameOverride: temporal
+  server:
+    enabled: true
+    image:
+      repository: ""             # images.temporal_server
+      tag: ""                    # temporal_server_image_tag
+      pullPolicy: IfNotPresent
+    # 2 per role, surge-only rollouts; per-role PDB + spread below.
+    replicaCount: 2
+    deploymentStrategy:
+      type: RollingUpdate
+      rollingUpdate:
+        maxUnavailable: 0
+        maxSurge: 1
+    nodeSelector:
+      node.kubernetes.io/instance-type: ""   # = workloadInstanceType (spec sets both)
+    config:
+      logLevel: info
+      persistence:
+        defaultStore: default
+        visibilityStore: visibility
+        # Number, not string: the server rejects a quoted value. Frozen at create.
+        numHistoryShards: 128    # $var.temporal_history_shards
+        datastores:
+          default:
+            sql:
+              createDatabase: false
+              manageSchema: false
+              pluginName: postgres12_pgx
+              databaseName: temporal
+              connectAddr: ""    # temporal_rds_connect_addr
+              connectProtocol: tcp
+              user: temporal_runtime
+              existingSecret: temporal-db-runtime
+              maxConns: 12
+              maxIdleConns: 6
+              maxConnLifetime: 1h
+              tls:
+                enabled: true
+                enableHostVerification: true
+                caFile: /etc/temporal/certs/rds/rds-ca.pem
+          visibility:
+            sql:
+              createDatabase: false
+              manageSchema: false
+              pluginName: postgres12_pgx
+              databaseName: temporal_visibility
+              connectAddr: ""    # temporal_rds_connect_addr
+              connectProtocol: tcp
+              user: temporal_runtime
+              existingSecret: temporal-db-runtime
+              maxConns: 4
+              maxIdleConns: 2
+              maxConnLifetime: 1h
+              tls:
+                enabled: true
+                enableHostVerification: true
+                caFile: /etc/temporal/certs/rds/rds-ca.pem
+      # Frontend mTLS; internode plaintext. refreshInterval hot-reloads renewals.
+      tls:
+        refreshInterval: 15m
+        frontend:
+          server:
+            certFile: /etc/temporal/certs/frontend/tls.crt
+            keyFile: /etc/temporal/certs/frontend/tls.key
+            requireClientAuth: true
+            clientCaFiles: [/etc/temporal/certs/frontend/ca.crt]
+          client:
+            serverName: ""       # temporal_host
+            rootCaFiles: [/etc/temporal/certs/frontend/ca.crt]
+        systemWorker:
+          certFile: /etc/temporal/certs/worker/tls.crt
+          keyFile: /etc/temporal/certs/worker/tls.key
+          # Explicit: a partial systemWorker block doesn't inherit frontend.client in 1.31.
+          client:
+            serverName: ""       # temporal_host
+            rootCaFiles: [/etc/temporal/certs/worker/ca.crt]
+    additionalVolumes:
+      - name: frontend-cert
+        secret:
+          secretName: temporal-frontend-cert
+      - name: worker-client-cert
+        secret:
+          secretName: temporal-worker-client-cert
+      - name: rds-ca
+        configMap:
+          name: temporal-rds-ca
+    additionalVolumeMounts:
+      - name: frontend-cert
+        mountPath: /etc/temporal/certs/frontend
+        readOnly: true
+      - name: worker-client-cert
+        mountPath: /etc/temporal/certs/worker
+        readOnly: true
+      - name: rds-ca
+        mountPath: /etc/temporal/certs/rds
+        readOnly: true
+    # Hard hostname spread, soft zone spread (nodegroup not proven multi-AZ).
+    # Selector omits app.kubernetes.io/instance: it is the parent release name
+    # here, unknown in values; one Temporal per namespace keeps it role-scoped.
+    frontend:
+      podDisruptionBudget: {minAvailable: 1}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels: {app.kubernetes.io/name: temporal, app.kubernetes.io/component: frontend}
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app.kubernetes.io/name: temporal, app.kubernetes.io/component: frontend}
+      resources:
+        requests: {cpu: 250m, memory: 512Mi}
+        limits: {memory: 512Mi}
+    history:
+      podDisruptionBudget: {minAvailable: 1}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels: {app.kubernetes.io/name: temporal, app.kubernetes.io/component: history}
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app.kubernetes.io/name: temporal, app.kubernetes.io/component: history}
+      resources:
+        requests: {cpu: 500m, memory: 1Gi}
+        limits: {memory: 1Gi}
+    matching:
+      podDisruptionBudget: {minAvailable: 1}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels: {app.kubernetes.io/name: temporal, app.kubernetes.io/component: matching}
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app.kubernetes.io/name: temporal, app.kubernetes.io/component: matching}
+      resources:
+        requests: {cpu: 250m, memory: 512Mi}
+        limits: {memory: 512Mi}
+    worker:
+      podDisruptionBudget: {minAvailable: 1}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels: {app.kubernetes.io/name: temporal, app.kubernetes.io/component: worker}
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app.kubernetes.io/name: temporal, app.kubernetes.io/component: worker}
+      resources:
+        requests: {cpu: 250m, memory: 512Mi}
+        limits: {memory: 512Mi}
+      # The chart gives the worker no probe; gate on the local metrics listener
+      # (a Temporal API call would be synthetic traffic + a circular dependency).
+      readinessProbe:
+        httpGet: {path: /metrics, port: metrics}
+        initialDelaySeconds: 15
+        periodSeconds: 10
+  # Off, but pinned: the chart's no-op schema Job runs this image, and the
+  # Pavo schema/namespace Jobs read it from here.
+  admintools:
+    enabled: false
+    image:
+      repository: ""             # images.temporal_admin
+      tag: ""                    # temporal_admin_tools_image_tag
+      pullPolicy: IfNotPresent
+    nodeSelector:
+      node.kubernetes.io/instance-type: ""   # = workloadInstanceType (spec sets both)
+  web:
+    enabled: false
+  schema:
+    useHelmHooks: false          # Pavo post-hook Jobs own DB + schema setup
+  shims:
+    dockerize: false
+    elasticsearchTool: false
+
+# Self-hosted Zitadel (zitadel_self_hosted.tf, zitadel_provision.tf, zitadel_readiness.tf).
+# Also reads top-level ingressClusterIssuer, workloadInstanceType, customerName, baseDomain.
+zitadel:
+  enabled: false               # zitadel_self_hosted_enabled
+  authHost: ""                 # zitadel_internal_host_header
+  internalUrl: ""              # zitadel_internal_base_url
+  serviceClusterIP: ""         # zitadel_service_cluster_ip
+  provision:
+    roleArn: ""                # zitadel_provision_role_arn
+    stateBucket: ""            # zitadel_state_bucket
+    idp:
+      automationEnabled: false   # $var.primary_external_identity_provider_automation_enabled
+      type: ""                   # primary_external_identity_provider_type
+      label: ""                  # primary_external_identity_provider_label
+      prompt: ""                 # primary_external_identity_provider_prompt
+      clientId: ""               # $var.primary_external_identity_provider_client_id
+      clientSecret: ""           # $var.primary_external_identity_provider_client_secret
+      oidcIssuer: ""             # $var.primary_external_identity_provider_oidc_issuer
+      samlMetadataUrl: ""        # $var.primary_external_identity_provider_saml_metadata_url
+      samlMetadataXmlBase64: ""  # zitadel_idp_saml_metadata_xml_base64
+      samlAttributeNames: ""     # $var.primary_external_identity_provider_saml_attribute_names

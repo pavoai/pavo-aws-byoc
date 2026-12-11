@@ -69,7 +69,7 @@ resource "terraform_data" "observability_convergence" {
 }
 
 resource "kubernetes_job_v1" "observability_readiness" {
-  count = local.obs_gate_count
+  count = local.obs_gate_count * local.k8s
 
   # Fail fast, with an actionable message, when the instance is routed at a cell
   # that was never bootstrapped for observability. Same shape as the eck_ready

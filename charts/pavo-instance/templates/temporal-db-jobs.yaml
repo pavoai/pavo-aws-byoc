@@ -1,0 +1,153 @@
+{{- if include "pavo.on" .Values.temporal.enabled }}
+{{- $addr := splitList ":" .Values.temporal.server.config.persistence.datastores.default.sql.connectAddr }}
+{{- if ne (len $addr) 2 }}{{ fail "temporal connectAddr must be host:port" }}{{ end }}
+{{- $admin := .Values.temporal.admintools.image }}
+# Post-hooks (release applied with wait: false): server pods crash-loop until
+# these finish, then recover. Idempotent, so they re-run on every upgrade.
+# Pods wait on the ESO-synced Secrets via secretKeyRef.
+# Bootstrap as RDS master: roles (ALTER ROLE reconciles passwords), DBs,
+# visibility statement_timeout, runtime DML grants incl. default privileges.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pavo-temporal-db-bootstrap-{{ .Release.Namespace }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "10"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: psql
+          image: {{ required "images.postgres_16_alpine" .Values.images.postgres_16_alpine }}
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              psql -v ON_ERROR_STOP=1 <<SQL
+              SELECT 'CREATE ROLE temporal_schema_admin LOGIN' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'temporal_schema_admin') \gexec
+              SELECT 'CREATE ROLE temporal_runtime LOGIN' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'temporal_runtime') \gexec
+              ALTER ROLE temporal_schema_admin LOGIN PASSWORD '$SCHEMA_ADMIN_PW';
+              ALTER ROLE temporal_runtime LOGIN PASSWORD '$RUNTIME_PW';
+              GRANT temporal_schema_admin TO $PGUSER;
+              SELECT 'CREATE DATABASE temporal OWNER temporal_schema_admin' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'temporal') \gexec
+              SELECT 'CREATE DATABASE temporal_visibility OWNER temporal_schema_admin' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'temporal_visibility') \gexec
+              -- Role-scoped, NOT DB-wide: the cap protects against runaway
+              -- visibility QUERIES; a DB-wide setting would also kill the schema
+              -- Job's long DDL (index builds) on future server upgrades.
+              ALTER ROLE temporal_runtime IN DATABASE temporal_visibility SET statement_timeout = '15s';
+              SQL
+              for db in temporal temporal_visibility; do
+                psql -v ON_ERROR_STOP=1 -d "$db" <<SQL
+              GRANT USAGE ON SCHEMA public TO temporal_runtime;
+              GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO temporal_runtime;
+              GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO temporal_runtime;
+              ALTER DEFAULT PRIVILEGES FOR ROLE temporal_schema_admin IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO temporal_runtime;
+              ALTER DEFAULT PRIVILEGES FOR ROLE temporal_schema_admin IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO temporal_runtime;
+              SQL
+              done
+              echo "Temporal DBs + roles ready."
+          env:
+            - name: PGHOST
+              value: {{ first $addr | quote }}
+            - name: PGPORT
+              value: {{ last $addr | quote }}
+            - name: PGDATABASE
+              value: postgres
+            - name: PGSSLMODE
+              value: verify-full
+            - name: PGSSLROOTCERT
+              value: /rds-ca/rds-ca.pem
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef:
+                  name: temporal-rds-master-credentials
+                  key: username
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: temporal-rds-master-credentials
+                  key: password
+            - name: SCHEMA_ADMIN_PW
+              valueFrom:
+                secretKeyRef:
+                  name: temporal-db-schema-admin
+                  key: password
+            - name: RUNTIME_PW
+              valueFrom:
+                secretKeyRef:
+                  name: temporal-db-runtime
+                  key: password
+          volumeMounts:
+            - name: rds-ca
+              mountPath: /rds-ca
+              readOnly: true
+      volumes:
+        - name: rds-ca
+          configMap:
+            name: temporal-rds-ca
+---
+# Schema as temporal_schema_admin (DDL off the runtime role); the chart's own
+# setup-schema + update-schema sequence. First ghcr-signed image in the chain.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pavo-temporal-schema-{{ .Release.Namespace }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "20"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        node.kubernetes.io/instance-type: {{ required "workloadInstanceType" .Values.workloadInstanceType | quote }}
+      containers:
+        - name: schema
+          image: "{{ required "temporal.admintools.image.repository" $admin.repository }}:{{ required "temporal.admintools.image.tag" $admin.tag }}"
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              export SQL_DATABASE=temporal
+              temporal-sql-tool setup-schema -v 0.0
+              temporal-sql-tool update-schema --schema-dir /etc/temporal/schema/postgresql/v12/temporal/versioned
+              export SQL_DATABASE=temporal_visibility
+              temporal-sql-tool setup-schema -v 0.0
+              temporal-sql-tool update-schema --schema-dir /etc/temporal/schema/postgresql/v12/visibility/versioned
+              echo "Temporal schemas ready."
+          env:
+            - name: SQL_PLUGIN
+              value: postgres12_pgx
+            - name: SQL_HOST
+              value: {{ first $addr | quote }}
+            - name: SQL_PORT
+              value: {{ last $addr | quote }}
+            - name: SQL_USER
+              valueFrom:
+                secretKeyRef:
+                  name: temporal-db-schema-admin
+                  key: username
+            - name: SQL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: temporal-db-schema-admin
+                  key: password
+            - name: SQL_TLS
+              value: "true"
+            - name: SQL_TLS_CA_FILE
+              value: /rds-ca/rds-ca.pem
+          volumeMounts:
+            - name: rds-ca
+              mountPath: /rds-ca
+              readOnly: true
+      volumes:
+        - name: rds-ca
+          configMap:
+            name: temporal-rds-ca
+{{- end }}

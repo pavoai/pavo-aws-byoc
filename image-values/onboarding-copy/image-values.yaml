@@ -1,64 +1,64 @@
 applications:
   github:
     image:
-      tag: "b0e1435191653f756fdc04165a83977a8a107e9f"
+      tag: "23c692e9d8721cd6a19b0beaf8b374c1b593ed30"
   dbt:
     image:
-      tag: "b0e1435191653f756fdc04165a83977a8a107e9f"
+      tag: "23c692e9d8721cd6a19b0beaf8b374c1b593ed30"
   databricks:
     image:
-      tag: "b0e1435191653f756fdc04165a83977a8a107e9f"
+      tag: "23c692e9d8721cd6a19b0beaf8b374c1b593ed30"
   eppo:
     image:
-      tag: "b0e1435191653f756fdc04165a83977a8a107e9f"
+      tag: "23c692e9d8721cd6a19b0beaf8b374c1b593ed30"
   statsig:
     image:
-      tag: "b0e1435191653f756fdc04165a83977a8a107e9f"
+      tag: "23c692e9d8721cd6a19b0beaf8b374c1b593ed30"
   shopify:
     image:
-      tag: "b0e1435191653f756fdc04165a83977a8a107e9f"
+      tag: "23c692e9d8721cd6a19b0beaf8b374c1b593ed30"
   intelligems:
     image:
-      tag: "b0e1435191653f756fdc04165a83977a8a107e9f"
+      tag: "23c692e9d8721cd6a19b0beaf8b374c1b593ed30"
   clickhouse:
     image:
-      tag: "b0e1435191653f756fdc04165a83977a8a107e9f"
+      tag: "23c692e9d8721cd6a19b0beaf8b374c1b593ed30"
   superset:
     image:
-      tag: "b0e1435191653f756fdc04165a83977a8a107e9f"
+      tag: "23c692e9d8721cd6a19b0beaf8b374c1b593ed30"
   snowflake:
     image:
-      tag: "b0e1435191653f756fdc04165a83977a8a107e9f"
+      tag: "23c692e9d8721cd6a19b0beaf8b374c1b593ed30"
   bigquery:
     image:
-      tag: "b0e1435191653f756fdc04165a83977a8a107e9f"
+      tag: "23c692e9d8721cd6a19b0beaf8b374c1b593ed30"
   redash:
     image:
-      tag: "b0e1435191653f756fdc04165a83977a8a107e9f"
+      tag: "23c692e9d8721cd6a19b0beaf8b374c1b593ed30"
   bitbucket:
     image:
-      tag: "b0e1435191653f756fdc04165a83977a8a107e9f"
+      tag: "23c692e9d8721cd6a19b0beaf8b374c1b593ed30"
   metabase:
     image:
-      tag: "b0e1435191653f756fdc04165a83977a8a107e9f"
+      tag: "23c692e9d8721cd6a19b0beaf8b374c1b593ed30"
   quicksight:
     image:
-      tag: "b0e1435191653f756fdc04165a83977a8a107e9f"
+      tag: "23c692e9d8721cd6a19b0beaf8b374c1b593ed30"
   powerbi:
     image:
-      tag: "b0e1435191653f756fdc04165a83977a8a107e9f"
+      tag: "23c692e9d8721cd6a19b0beaf8b374c1b593ed30"
   orchestrator-api:
     image:
-      tag: "b0e1435191653f756fdc04165a83977a8a107e9f"
+      tag: "23c692e9d8721cd6a19b0beaf8b374c1b593ed30"
   orchestrator-v2:
     image:
-      tag: "b0e1435191653f756fdc04165a83977a8a107e9f"
+      tag: "23c692e9d8721cd6a19b0beaf8b374c1b593ed30"
   nugget-worker:
     image:
-      tag: "b0e1435191653f756fdc04165a83977a8a107e9f"
+      tag: "23c692e9d8721cd6a19b0beaf8b374c1b593ed30"
   rag-worker:
     image:
-      tag: "b0e1435191653f756fdc04165a83977a8a107e9f"
+      tag: "23c692e9d8721cd6a19b0beaf8b374c1b593ed30"
   rag-service:
     image:
-      tag: "b0e1435191653f756fdc04165a83977a8a107e9f"
+      tag: "23c692e9d8721cd6a19b0beaf8b374c1b593ed30"

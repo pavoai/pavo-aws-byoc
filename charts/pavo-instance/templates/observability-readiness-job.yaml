@@ -1,0 +1,165 @@
+{{- if include "pavo.on" .Values.observabilityReadiness.enabled }}
+{{- $marker := "pavo-obs-readiness-done" }}
+# Job SA: writes the success marker only.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pavo-obs-readiness
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pavo-obs-readiness
+rules:
+  # create cannot be scoped by resourceNames.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ $marker | quote }}]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pavo-obs-readiness
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pavo-obs-readiness
+subjects:
+  - kind: ServiceAccount
+    name: pavo-obs-readiness
+    namespace: {{ .Release.Namespace }}
+{{- /* Install always; upgrade only until a run has succeeded (marker present). */}}
+{{- if or .Release.IsInstall (not (lookup "v1" "ConfigMap" .Release.Namespace $marker)) }}
+---
+# Creation assertion that the cell's observability data path came up.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pavo-obs-readiness
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "60"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: 1
+  # Above the script's 600s budget, so the script names the failing check.
+  activeDeadlineSeconds: 720
+  ttlSecondsAfterFinished: 600
+  template:
+    spec:
+      restartPolicy: Never
+      enableServiceLinks: false
+      serviceAccountName: pavo-obs-readiness
+      # Only outbound HTTP; schedulable before the workload pool fills in.
+      tolerations:
+        - key: CriticalAddonsOnly
+          operator: Exists
+      containers:
+        - name: readiness
+          image: {{ required "images.alpine_k8s" .Values.images.alpine_k8s }}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+
+              # ONE end-to-end wall-clock budget, shared by every check, rather
+              # than a per-check attempt count.
+              #
+              # A per-check count cannot be reasoned about: an attempt costs up to
+              # `--max-time 8` plus `sleep 5`, so "60 attempts" is up to 13 minutes
+              # for ONE check and ~65 minutes for five. The Job's
+              # active_deadline_seconds would kill it partway through the second
+              # check, and every later check would silently never get the retry
+              # budget its code claimed to give it.
+              #
+              # With a shared deadline the arithmetic is honest: checks that pass
+              # quickly leave their unused time to the ones that do not, and the
+              # total is bounded by a number that actually matches the Job's own
+              # deadline. active_deadline_seconds is set ABOVE this budget so the
+              # script reports the failure itself, with which check failed, instead
+              # of being killed with no explanation.
+              BUDGET_SECONDS=600
+              DEADLINE=$(( $(date +%s) + BUDGET_SECONDS ))
+              remaining() { echo $(( DEADLINE - $(date +%s) )); }
+
+              # Both retry loops below set a success flag and assert it AFTER the
+              # loop, rather than failing inside the loop on `[ "$i" = <bound> ]`.
+              # That shape looks equivalent and is not: it couples the guard to a
+              # magic constant matching the loop bound, so changing the bound
+              # without changing the constant makes the loop fall through to
+              # SUCCESS. Caught exactly that way while testing this file — a check
+              # that silently stops checking is the failure mode this barrier
+              # exists to prevent, so it must not be reintroduced here.
+              probe() {
+                local label="$1" url="$2" ok=0
+                echo "asserting $label ..."
+                while [ "$(remaining)" -gt 0 ]; do
+                  if curl -fsS --connect-timeout 3 --max-time 8 "$url" >/dev/null 2>&1; then
+                    ok=1
+                    break
+                  fi
+                  sleep 5
+                done
+                if [ "$ok" != 1 ]; then
+                  echo "FATAL: $label did not become ready within the ${BUDGET_SECONDS}s"
+                  echo "       convergence budget ($url)"
+                  return 1
+                fi
+                echo "  $label OK ($(remaining)s of budget left)"
+              }
+
+              NS="pavo-observability"
+              PROM="http://pavo-observability-prometheus-server.$NS.svc"
+
+              # --- the serving layer -------------------------------------------
+              probe "Prometheus"     "$PROM/-/ready"
+              probe "Alertmanager"   "http://pavo-observability-prometheus-alertmanager.$NS.svc:9093/-/ready"
+              # Grafana's /api/health reports DATABASE status and returns 503 when
+              # it cannot reach Postgres, so this covers the Postgres StatefulSet
+              # transitively. There is deliberately no separate Postgres probe.
+              probe "Grafana"        "http://pavo-observability-grafana.$NS.svc/api/health"
+              probe "OTel collector" "http://pavo-otel-collector.$NS.svc:8888/metrics"
+
+              # --- the DATA PATH, which is the point ---------------------------
+              # Everything above proves processes are listening. This proves the
+              # pipeline actually carries data: Prometheus must be SERVING kube_*
+              # series, which is only true if kube-state-metrics is running AND
+              # being scraped successfully.
+              #
+              # This is the assertion that catches a kube-state-metrics outage
+              # where every process above is healthy and no metrics about
+              # workloads exist.
+              echo "asserting kube-state-metrics series are being served ..."
+              series_ok=0
+              while [ "$(remaining)" -gt 0 ]; do
+                n="$(curl -fsS --connect-timeout 3 --max-time 8 \
+                      --data-urlencode 'query=count(kube_deployment_spec_replicas)' \
+                      "$PROM/api/v1/query" 2>/dev/null \
+                      | jq -r '.data.result[0].value[1] // "0"' 2>/dev/null || echo 0)"
+                if [ "${n:-0}" -gt 0 ] 2>/dev/null; then
+                  series_ok=1
+                  echo "  kube_deployment_spec_replicas: $n series OK"
+                  break
+                fi
+                sleep 5
+              done
+              if [ "$series_ok" != 1 ]; then
+                echo "FATAL: Prometheus is up but serving no kube_* series."
+                echo "       kube-state-metrics is down or not being scraped."
+                echo "       Every workload-health alert on this cell is silently"
+                echo "       inert until this is fixed — the rules compare empty"
+                echo "       vectors and never fire."
+                exit 1
+              fi
+
+              echo "OBSERVABILITY CONVERGED"
+              # Marker skips this Job on later upgrades; outside the release so it persists.
+              kubectl -n {{ .Release.Namespace }} create configmap {{ $marker }} \
+                --from-literal=version={{ .Chart.Version | quote }} \
+                || kubectl -n {{ .Release.Namespace }} get configmap {{ $marker }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,21 @@
+# Per-instance ESO identity and store: reads only this instance's secrets.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Values.eso.serviceAccountName }}
+  annotations:
+    eks.amazonaws.com/role-arn: {{ required "eso.roleArn" .Values.eso.roleArn | quote }}
+---
+apiVersion: external-secrets.io/v1beta1
+kind: SecretStore
+metadata:
+  name: pavo-aws-sm
+spec:
+  provider:
+    aws:
+      service: SecretsManager
+      region: {{ required "awsRegion" .Values.awsRegion }}
+      auth:
+        jwt:
+          serviceAccountRef:
+            name: {{ .Values.eso.serviceAccountName }}

@@ -1,0 +1,70 @@
+{{- if include "pavo.on" .Values.elasticsearch.enabled }}
+# Registers the snapshot repo, runs _verify, upserts SLM. Idempotent, so it runs
+# on every install/upgrade; a failed _verify fails the release, never shipping a
+# cluster without working backups.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: es-bootstrap
+  labels:
+    pavo.ai/es-client: "true"
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "10"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: 6
+  activeDeadlineSeconds: 900
+  template:
+    metadata:
+      labels:
+        pavo.ai/es-client: "true"
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: bootstrap
+          image: {{ required "images.curl" .Values.images.curl }}
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              until curl -fsS --cacert /etc/es-ca/ca.crt -u "$USER:$PASS" \
+                "$ES_URL/_cluster/health?wait_for_status=yellow&timeout=60s"; do
+                echo "waiting for Elasticsearch..."; sleep 10
+              done
+              # Register S3 repo. NO server_side_encryption flag (that requests AES256, not
+              # the CMK) — the bucket's SSE-KMS default applies the customer key.
+              curl -fsS --cacert /etc/es-ca/ca.crt -u "$USER:$PASS" -XPUT "$ES_URL/_snapshot/pavo_s3" \
+                -H 'Content-Type: application/json' \
+                -d "{\"type\":\"s3\",\"settings\":{\"bucket\":\"$SNAPSHOT_BUCKET\",\"base_path\":\"repositories/pavo-es-primary\",\"compress\":true}}"
+              # _verify surfaces broken IRSA/KMS/endpoint wiring at provision time (fails the Job).
+              curl -fsS --cacert /etc/es-ca/ca.crt -u "$USER:$PASS" -XPOST "$ES_URL/_snapshot/pavo_s3/_verify"
+              # SLM: every 30 min, retain 7d (min 24 / max 336). SLM is the SOLE deleter.
+              curl -fsS --cacert /etc/es-ca/ca.crt -u "$USER:$PASS" -XPUT "$ES_URL/_slm/policy/pavo_30m_7d" \
+                -H 'Content-Type: application/json' \
+                -d '{"schedule":"0 */30 * * * ?","name":"<pavo-snap-{now/d{yyyy.MM.dd-HH.mm}}>","repository":"pavo_s3","config":{"indices":["*"],"include_global_state":false},"retention":{"expire_after":"7d","min_count":24,"max_count":336}}'
+          env:
+            - name: ES_URL
+              value: https://pavo-es-es-http.{{ .Release.Namespace }}.svc:9200
+            - name: SNAPSHOT_BUCKET
+              value: {{ required "elasticsearch.snapshotBucket" .Values.elasticsearch.snapshotBucket | quote }}
+            - name: USER
+              valueFrom:
+                secretKeyRef:
+                  name: es-bootstrap-user
+                  key: username
+            - name: PASS
+              valueFrom:
+                secretKeyRef:
+                  name: es-bootstrap-user
+                  key: password
+          volumeMounts:
+            - name: es-ca
+              mountPath: /etc/es-ca
+              readOnly: true
+      volumes:
+        - name: es-ca
+          secret:
+            secretName: pavo-es-es-http-certs-public
+{{- end }}

@@ -1,0 +1,34 @@
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: pavo-nginx
+  labels:
+    app.kubernetes.io/component: controller
+    app.kubernetes.io/instance: ingress-nginx
+    app.kubernetes.io/name: ingress-nginx
+spec:
+  controller: k8s.io/ingress-nginx
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: pavo-letsencrypt-prod
+spec:
+  acme:
+    email: dev@pavoai.com
+    server: https://acme-v02.api.letsencrypt.org/directory
+    privateKeySecretRef:
+      name: pavo-letsencrypt-prod-account-key
+    solvers:
+      - http01:
+          ingress:
+            class: pavo-nginx
+---
+# Strict cells: the NLB terminates TLS with the ACM cert (pavoCert) and
+# re-encrypts to nginx without validating it, so a self-signed leaf is enough.
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: pavo-selfsigned
+spec:
+  selfSigned: {}

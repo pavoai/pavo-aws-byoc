@@ -17,7 +17,7 @@ variable "zitadel_provisioner_image" {
   type        = string
   # cosign-signed by cloud-build-zitadel-prov@onboarding-455713 + SBOM/vuln/OpenVEX
   # attestations.
-  default = "ghcr.io/pavoai/zitadel-provisioner@sha256:29d4197153e4621201537ea72c06631387ac143eb97bd69929a70ad224bc4ef3"
+  default = "ghcr.io/pavoai/zitadel-provisioner@sha256:4bb0d480102222bb278b9e07d53946a5b8aa32887b5c50c8b3d7993605360647"
 }
 
 variable "primary_external_identity_provider_automation_enabled" {
@@ -202,7 +202,7 @@ data "aws_iam_policy_document" "zitadel_provision" {
   statement {
     sid       = "StateBucketCMK"
     effect    = "Allow"
-    actions   = ["kms:Encrypt", "kms:Decrypt", "kms:GenerateDataKey", "kms:DescribeKey"]
+    actions   = ["kms:Decrypt", "kms:GenerateDataKey", "kms:DescribeKey"]
     resources = [data.aws_kms_key.cell_cmk.arn]
     condition {
       test     = "StringEquals"
@@ -220,7 +220,7 @@ resource "aws_iam_role_policy" "zitadel_provision" {
 }
 
 resource "kubernetes_service_account_v1" "zitadel_provision" {
-  count = local.zitadel_count
+  count = local.zitadel_count * local.k8s
   metadata {
     name      = local.zitadel_provision_sa
     namespace = local.zitadel_namespace
@@ -234,7 +234,7 @@ resource "kubernetes_service_account_v1" "zitadel_provision" {
 # The provision SA writes the two handoff objects via kubectl apply (GET, then
 # POST or PATCH). create can't be name-scoped; get/patch are.
 resource "kubernetes_role_v1" "zitadel_provision" {
-  count = local.zitadel_count
+  count = local.zitadel_count * local.k8s
   metadata {
     name      = local.zitadel_provision_sa
     namespace = local.zitadel_namespace
@@ -259,7 +259,7 @@ resource "kubernetes_role_v1" "zitadel_provision" {
 }
 
 resource "kubernetes_role_binding_v1" "zitadel_provision" {
-  count = local.zitadel_count
+  count = local.zitadel_count * local.k8s
   metadata {
     name      = local.zitadel_provision_sa
     namespace = local.zitadel_namespace
@@ -281,7 +281,7 @@ resource "kubernetes_role_binding_v1" "zitadel_provision" {
 # inlined) into the Provision Job env — off the Pod spec / etcd pod object.
 # (The value is already a sensitive TF var, so this adds no new state exposure.)
 resource "kubernetes_secret_v1" "zitadel_idp_client_secret" {
-  count = local.zitadel_count
+  count = local.zitadel_count * local.k8s
   metadata {
     name      = "zitadel-idp-client-secret"
     namespace = local.zitadel_namespace
@@ -294,7 +294,7 @@ resource "kubernetes_secret_v1" "zitadel_idp_client_secret" {
 # Base64 SAML XML — referenced (not inlined) into the Provision Job env so
 # quotes/newlines never hit the Pod spec. Decode happens in customer-bootstrap.
 resource "kubernetes_secret_v1" "zitadel_idp_saml_metadata" {
-  count = local.zitadel_count
+  count = local.zitadel_count * local.k8s
   metadata {
     name      = "zitadel-idp-saml-metadata"
     namespace = local.zitadel_namespace
@@ -308,7 +308,7 @@ resource "kubernetes_secret_v1" "zitadel_idp_saml_metadata" {
 # container that materializes the K8s objects api-gateway + frontend consume.
 # -----------------------------------------------------------------------------
 resource "kubernetes_job_v1" "zitadel_provision" {
-  count = local.zitadel_count
+  count = local.zitadel_count * local.k8s
 
   depends_on = [
     kubernetes_deployment_v1.zitadel, # Zitadel is serving

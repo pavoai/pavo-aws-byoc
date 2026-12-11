@@ -1,0 +1,81 @@
+{{- if include "pavo.on" .Values.temporal.enabled }}
+{{- $host := .Values.temporal.server.config.tls.frontend.client.serverName }}
+# SelfSigned -> root CA -> CA Issuer -> leafs. cert-manager renews leafs; the
+# server hot-reloads them. Consumers mount the Secrets, so they wait on issuance.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: temporal-selfsigned
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: temporal-root-ca
+spec:
+  isCA: true
+  commonName: pavo-temporal-root-ca-{{ .Release.Namespace }}
+  secretName: temporal-root-ca
+  duration: 87600h # 10y: rotating the root is a full-cluster cert swap
+  renewBefore: 8760h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: temporal-selfsigned
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: temporal-ca
+spec:
+  ca:
+    secretName: temporal-root-ca
+---
+# SANs = the in-cluster service name, so clients need no server-name override.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: temporal-frontend-cert
+spec:
+  secretName: temporal-frontend-cert
+  duration: 2160h # 90d
+  renewBefore: 720h
+  privateKey:
+    algorithm: RSA
+    size: 2048
+  usages: [digital signature, key encipherment, server auth]
+  dnsNames:
+    - {{ $host }}
+    - {{ $host }}.cluster.local
+    - temporal-frontend
+  issuerRef:
+    name: temporal-ca
+    kind: Issuer
+    group: cert-manager.io
+{{- /* Client certs (Secret name -> CN); each Secret carries ca.crt too. */}}
+{{- $clients := dict "temporal-intern-client-cert" "pavo-intern" "temporal-ui-client-cert" "temporal-web-ui" "temporal-admin-client-cert" "temporal-admin-job" "temporal-worker-client-cert" "temporal-system-worker" }}
+{{- range $name, $cn := $clients }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $name }}
+spec:
+  secretName: {{ $name }}
+  commonName: {{ $cn }}
+  duration: 2160h # 90d
+  renewBefore: 720h
+  privateKey:
+    algorithm: RSA
+    size: 2048
+  usages: [digital signature, key encipherment, client auth]
+  issuerRef:
+    name: temporal-ca
+    kind: Issuer
+    group: cert-manager.io
+{{- end }}
+{{- end }}

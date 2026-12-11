@@ -29,7 +29,7 @@ product exposes them).
 | `e2b_gcs_template_id` | `e2b_gcs_template_id` | String | no | yes | GCS-fuse capable E2B template ID used when sandbox GCS mount is enabled. |
 | `e2b_template_id` | `e2b_template_id` | String | no | yes | Default E2B template ID for agent computer sessions (non-GCS path). Empty keeps runtime defaults. |
 | `efs_iam_auth_enforced` | `efs_iam_auth_enforced` | Boolean | no | no | EFS mounts must be IAM-signed by the CSI node role (StorageClass gets the iam mount option). Set at creation only (not modifiable): flipping an existing instance would deny its already-bound PVs, which mount anonymously, on next remount. Create new instances with true. AWS BYOC only; unused on GCP. |
-| `elastic_cloud_region` | `elastic_cloud_region` | String | yes | no | Elastic Cloud region for the ES deployment (e.g. us-east-2). |
+| `elastic_cloud_region` | `elastic_cloud_region` | String | no | no | Elastic Cloud region for the ES deployment (e.g. us-east-2). |
 | `email_enabled` | `email_enabled` | String | no | yes | Master switch for this instance's email path (login + all notifications). 'true' = email on (SES on AWS, Brevo on GCP); 'false' = strict/air-gapped (no backend wired, OTP endpoints 403, invitations return a copyable link). Empty (default) derives the POSTURE-AWARE default, preserving the old enable_email_login behavior: off for self_hosted/IdP-only instances, on for cloud. Replaces enable_email_l… |
 | `enable_lambda_microvms` | `enable_lambda_microvms` | Boolean | no | yes | DEPRECATED - has no effect. The Lambda MicroVM IAM grants are now rendered unconditionally on every AWS cell. Gating them on this per-instance parameter took the grants offline during every deploy: an early deploy phase renders Terraform without the instance parameters, so the gate evaluated false and the workload role's policy was re-applied without the MicroVM statements. This parameter is reta… |
 | `es_mode` | `es_mode` | String | no | yes | Elasticsearch backend for this instance: 'cloud' (default — external Elastic Cloud, unchanged behavior) or 'self_hosted' (in-VPC Elasticsearch via ECK, EBS under the customer CMK, snapshots to a customer S3 bucket). AWS BYOC only; unused on GCP. Modifiable post-create, but switching backends is operator-gated (ES snapshot/restore) — there is no automatic data migration. Observability backend is c… |
@@ -47,6 +47,7 @@ product exposes them).
 | `openai_api_key` | `openai_api_key` | Password | no | yes | OpenAI API key for this tenant. Optional; leave empty on Bedrock-only installs (llm_cloud_only=true, the default), and strict cells blank it regardless. Rotate via instance modify. The snake_case key is the canonical name — do NOT pass `openaiApiKey` (camelCase) on modify, Omnistrate accepts unknown keys silently and the snake_case slot stays empty. |
 | `parallel_api_key` | `parallel_api_key` | Password | no | yes | Parallel web-search API key for this tenant. Per-customer; set at instance create and rotate via instance modify. Empty disables Parallel web search in intern. |
 | `pavo_computer_backend` | `pavo_computer_backend` | String | no | yes | Legacy computer backend selector (for example: e2b). |
+| `pod_subnet_ids` | `pod_subnet_ids` | String | yes | no | Comma-separated non-routable subnets for pod IPs, one per node-subnet zone. |
 | `primary_external_identity_provider_automation_enabled` | `primary_external_identity_provider_automation_enabled` | Boolean | no | yes | self_hosted only: provision the customer IdP + IdP-only login policy in-VPC. Requires the client_id/secret (+ oidc_issuer or saml_metadata_url or saml_metadata_xml_base64) below. |
 | `primary_external_identity_provider_client_id` | `primary_external_identity_provider_client_id` | String | no | yes | Client identifier for this tenant's primary external identity provider. |
 | `primary_external_identity_provider_client_secret` | `primary_external_identity_provider_client_secret` | Password | no | yes | Client secret for this tenant's primary external identity provider. |
@@ -62,8 +63,10 @@ product exposes them).
 | `primary_external_identity_provider_saml_sp_entity_id` | `primary_external_identity_provider_saml_sp_entity_id` | String | no | no | Pavo-internal. Zitadel SAML SP EntityID (identical to metadata URL today). Empty for non-SAML. Produced by pavo-customer-bootstrap. |
 | `primary_external_identity_provider_saml_sp_metadata_url` | `primary_external_identity_provider_saml_sp_metadata_url` | String | no | no | Pavo-internal. Zitadel SAML SP metadata URL. Empty for non-SAML. Produced by pavo-customer-bootstrap. |
 | `primary_external_identity_provider_type` | `primary_external_identity_provider_type` | String | no | yes | IdP type (google / okta / oidc). Empty for no-IdP customers. Cloud: produced by pavo-customer-bootstrap. self_hosted: instance-modifiable input forwarded to in-VPC identity provisioning and re-exported to the frontend. |
+| `private_subnet_ids` | `node_subnet_ids` | String | yes | no | Comma-separated routable subnets for nodes and the EKS control plane ENIs. |
 | `rds_deletion_protection` | `rds_deletion_protection` | Boolean | no | yes | AWS-native deletion protection on the RDS instance. The intentional override that allows terraform destroy to remove the database; set false before issuing instance delete on Dev/test recreate cycles. |
 | `redis_security_phase` | `redis_security_phase` | String | no | yes | ElastiCache TLS + AUTH rollout. AWS forbids skipping steps on an existing instance, so modify one step at a time and verify between: off (default, plaintext, no token) -> tls_preferred (TLS on, pods move to rediss://) -> tls_required (plaintext refused, token optional, pods send it) -> enforced (token required). Create new instances with enforced. No rollback below tls_required once enforced. AWS… |
+| `resource_tags` | `resource_tags` | String | no | no | Customer tags for every AWS resource Pavo creates: comma-separated key=value pairs. Pavo's own keys win on collision. |
 | `sandbox_gcsfuse_enabled` | `sandbox_gcsfuse_enabled` | Boolean | no | yes | Enable GCS-fuse mount credentials for E2B sandboxes. |
 | `sandbox_gcsfuse_key_json` | `sandbox_gcsfuse_key_json` | Password | no | yes | Service-account JSON used by E2B sandboxes to mount the intern data bucket with gcsfuse. |
 | `sumble_api_key` | `sumble_api_key` | Password | no | yes | Sumble company-enrichment API key for this tenant. Per-customer; set at instance create and rotate via instance modify. Empty disables Sumble enrichment in intern. |
@@ -74,13 +77,13 @@ product exposes them).
 | `temporal_payload_codec_key` | `temporal_payload_codec_key` | Password | no | yes | Temporal payload codec key for this tenant. Must be EMPTY or exactly 64 hex characters (32 bytes) — terraform-validated; generate with `openssl rand -hex 32`. A base64 value (44 chars, trailing '=') is REJECTED at pavoInfra plan time. Per-customer v0 static key; set at instance create and rotate via instance modify. WARNING: changing this on a live instance makes previously encrypted Temporal pay… |
 | `worker_proxy_routing_enabled` | `worker_proxy_routing_enabled` | Boolean | no | yes | Route sandbox worker egress through capability-proxy. |
 | `zitadel_idp_id` | `zitadel_idp_id` | String | no | no | Pavo-internal. Zitadel OAuth IdP ID (google / oidc). Empty for no-IdP or SAML customers. Produced by pavo-customer-bootstrap. |
-| `zitadel_issuer` | `zitadel_issuer` | String | yes | no | Pavo-internal. Produced by pavo-customer-bootstrap. Set once per customer. |
+| `zitadel_issuer` | `zitadel_issuer` | String | no | no | Pavo-internal. Produced by pavo-customer-bootstrap. Set once per customer. |
 | `zitadel_mode` | `zitadel_mode` | String | no | yes | Identity hosting mode: 'cloud' (default — the shared central Zitadel at auth.pavoai.com, unchanged) or 'self_hosted' (a per-customer Zitadel + DB inside this instance's cluster; auth never leaves the VPC). Separate from es_mode/grafana_mode so identity can be flipped independently. AWS BYOC only; unused on GCP. |
-| `zitadel_oidc_client_id` | `zitadel_oidc_client_id` | String | yes | no | Pavo-internal. Produced by pavo-customer-bootstrap. Set once per customer. |
-| `zitadel_oidc_client_secret` | `zitadel_oidc_client_secret` | Password | yes | no | Pavo-internal. Produced by pavo-customer-bootstrap. Set once per customer. Masked in Omnistrate output (type Password). |
-| `zitadel_org_id` | `zitadel_org_id` | String | yes | no | Pavo-internal. Produced by pavo-customer-bootstrap. Set once per customer. |
-| `zitadel_org_primary_domain` | `zitadel_org_primary_domain` | String | yes | no | Pavo-internal. Customer-stable Zitadel org domain (<customer_name>.auth.pavoai.com). Produced by pavo-customer-bootstrap. |
-| `zitadel_project_id` | `zitadel_project_id` | String | yes | no | Pavo-internal. Produced by pavo-customer-bootstrap. Set once per customer. |
+| `zitadel_oidc_client_id` | `zitadel_oidc_client_id` | String | no | no | Pavo-internal. Produced by pavo-customer-bootstrap. Set once per customer. |
+| `zitadel_oidc_client_secret` | `zitadel_oidc_client_secret` | Password | no | no | Pavo-internal. Produced by pavo-customer-bootstrap. Set once per customer. Masked in Omnistrate output (type Password). |
+| `zitadel_org_id` | `zitadel_org_id` | String | no | no | Pavo-internal. Produced by pavo-customer-bootstrap. Set once per customer. |
+| `zitadel_org_primary_domain` | `zitadel_org_primary_domain` | String | no | no | Pavo-internal. Customer-stable Zitadel org domain (<customer_name>.auth.pavoai.com). Produced by pavo-customer-bootstrap. |
+| `zitadel_project_id` | `zitadel_project_id` | String | no | no | Pavo-internal. Produced by pavo-customer-bootstrap. Set once per customer. |
 
 ## Omnistrate system values
 
@@ -88,11 +91,7 @@ Filled in by Omnistrate from the deployment cell or instance.
 
 | Variable | Value |
 |---|---|
-| `aws_region` | The AWS region of the deployment cell. |
-| `eks_cluster_name` | The EKS cluster name of the deployment cell. |
-| `eks_oidc_provider` | The EKS cluster's OIDC issuer (for IRSA). |
 | `instance_id` | The Omnistrate instance ID. |
-| `vpc_id` | The VPC ID of the deployment cell. |
 
 ## Pavo-managed secrets
 
@@ -114,7 +113,15 @@ Set by Pavo from its secret store; the values are never shown.
 
 | Variable | Value | Description |
 |---|---|---|
+| `aws_region` | `"{{ $cellInfra.out.region }}"` | AWS region (from $sys.deploymentCell.region) |
 | `edge_certificate_arn` | `"{{ $pavoCert.out.certificate_arn }}"` | ACM certificate requested by the pavoCert resource (pavo-cert-aws). Strict posture waits for it to be ISSUED (see edge_certificate.tf); ignored on standard. |
+| `efs_csi_node_role_arn` | `"{{ $cellInfra.out.efs_csi_role_arn }}"` | EFS CSI node IRSA role the EFS file system policy names when kubernetes_owner = "helm". Terraform mode reads it from kube-system/efs-csi-node-sa. |
+| `eks_cluster_name` | `"{{ $cellInfra.out.cluster_name }}"` | EKS cluster name for kubernetes provider auth (from $sys.deploymentCell.kubernetesClusterID) |
+| `eks_oidc_provider` | `"{{ $cellInfra.out.oidc_issuer }}"` | EKS OIDC provider URL without https:// (from $sys.deploymentCell.oidcIssuerID) |
+| `enable_vpc_endpoints` | `false` | Provision VPC interface endpoints (AWS PrivateLink) for Bedrock (control plane + runtime), KMS, Secrets Manager, ECR, SQS, SNS, STS, RDS, ElastiCache, EFS, IAM, ACM (strict only), and SES (when email is enabled) so those AWS API calls stay on AWS's network over PrivateLink. Only the services no existing private-DNS endpoint already serves are created (the cell bootstrap owns most of them). Defaul… |
+| `kubernetes_owner` | `"helm"` | Who creates the instance's Kubernetes objects: "terraform" (this module) or "helm" (the pavo-instance chart; AWS resources only here). |
+| `strict_internet_egress` | `true` | Under strict, also allow TCP 443 to any address. For a customer network that serves AWS APIs and SaaS through its own endpoints or NAT and controls egress itself (BYOK). IMDS (port 80) stays denied. |
+| `vpc_id` | `"{{ $cellInfra.out.vpc_id }}"` | VPC ID for private connectivity (from $sys.deploymentCell.cloudProviderNetworkID) |
 
 ## Module defaults
 
@@ -125,9 +132,8 @@ Not set by Omnistrate, so the module's own default applies.
 | `base_domain` | `"pavoai.dev"` | no | Fallback base domain for customer frontends when app_domain is empty (e.g., 'pavoai.dev'). |
 | `db_instance_class` | `"db.r6g.large"` | no | RDS instance class for the PostgreSQL instance |
 | `elasticsearch_api_key` | `""` | yes | Elasticsearch API key (for imported clusters) |
-| `enable_vpc_endpoints` | `true` | no | Provision VPC interface endpoints (AWS PrivateLink) for Bedrock (control plane + runtime), KMS, Secrets Manager, ECR, SQS, SNS, STS, RDS, ElastiCache, EFS, IAM, ACM (strict only), and SES (when email is enabled) so those AWS API calls stay on AWS's network over PrivateLink. Only the services no existing private-DNS endpoint already serves are created (the cell bootstrap owns most of them). Defaul… |
 | `extra_cors_origins` | `[]` | no | Additional S3 CORS origins for direct Terraform module consumers. Not exposed as an Omnistrate apiParameter. |
 | `postgres_engine_version` | `"16.14"` | no | RDS PostgreSQL engine version for the app + (self-hosted) Temporal databases. NOT hardcoded: AWS retires specific minor versions over time, and a pinned minor keeps working for existing (grandfathered) instances while silently breaking the NEXT new-instance create ("Cannot find version X for postgres"). Bump this default to a currently-creatable minor when AWS deprecates the old one. Check with:… |
 | `primary_external_identity_provider_saml_metadata_xml` | `""` | yes | self_hosted only: raw SAML metadata XML for direct Terraform callers. pavoInfra base64encodes this (the one allowed identity transform) before handing it to pavo-customer-bootstrap. When both XML forms are set, xml_base64 wins. |
 | `redis_node_type` | `"cache.t3.medium"` | no | ElastiCache node type for gateway, intern, and onboarding Redis. |
-| `zitadel_provisioner_image` | `"ghcr.io/pavoai/zitadel-provisioner@sha256:29d4197153e4621201537ea72c06631387ac143eb97bd69929a70ad224bc4ef3"` | no | Digest-pinned zitadel-provisioner image (ghcr.io/pavoai/zitadel-provisioner@sha256:...). Built + cosign-signed + attested (SBOM/vuln/OpenVEX) by the zitadel-provisioner-omnistrate Cloud Build trigger; pin the resulting digest here. |
+| `zitadel_provisioner_image` | `"ghcr.io/pavoai/zitadel-provisioner@sha256:4bb0d480102222bb278b9e07d53946a5b8aa32887b5c50c8b3d7993605360647"` | no | Digest-pinned zitadel-provisioner image (ghcr.io/pavoai/zitadel-provisioner@sha256:...). Built + cosign-signed + attested (SBOM/vuln/OpenVEX) by the zitadel-provisioner-omnistrate Cloud Build trigger; pin the resulting digest here. |
